@@ -1,7 +1,7 @@
 {
   "name": "ssh-rs",
   "version": "0.3.2",
-  "description": "SSH for the browser over a caller-supplied byte stream, backed by russh compiled to WebAssembly.",
+  "description": "SSH for browsers and Node.js over a caller-supplied byte stream, backed by russh compiled to WebAssembly.",
   "license": "MIT",
   "repository": {
     "type": "git",

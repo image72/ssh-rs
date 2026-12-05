@@ -64,7 +64,7 @@ echo "building ssh wasm (cargo + zig)"
 		AR_wasm32_unknown_unknown="$tmp/zigar" \
 		ZIG_GLOBAL_CACHE_DIR="$tmp/zig-global" \
 		ZIG_LOCAL_CACHE_DIR="$tmp/zig-local" \
-		cargo build --target wasm32-unknown-unknown --release
+		cargo build --locked --target wasm32-unknown-unknown --release
 )
 
 mkdir -p "$here/dist"

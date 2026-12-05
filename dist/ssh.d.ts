@@ -20,7 +20,7 @@ export class SshClient {
      * | `privateKey` | string | OpenSSH/PEM private key |
      * | `privateKeyPassphrase` | string | optional key passphrase |
      * | `cols`, `rows` | number | initial PTY size (default 80×24) |
-     * | `onHostKey` | `(fp) => boolean` | synchronous host-key decision |
+     * | `onHostKey` | `(fp, algorithm) => boolean` | synchronous host-key decision |
      * | `onData` | `(bytes) => void` | PTY output |
      * | `onError` | `(message) => void` | channel/transport errors |
      * | `onDone` | `() => void` | channel closed |
@@ -30,8 +30,10 @@ export class SshClient {
      * (the JS bridge normalizes it to `host key rejected`). The rejected
      * connection is unusable; the caller must open a new transport and retry.
      *
-     * Resolves to `{ read(s): bool, resize(rows, cols): void, close(): void }`.
-     * `read` returns `false` when the 64-entry stdin queue is full.
+     * Resolves to `{ read(bytes): bool, resize(rows, cols): void, close(): void }`.
+     * `read` accepts a `Uint8Array` and returns `false` when the 64-entry
+     * stdin queue is full or the channel is closing. A single writer task
+     * serializes stdin, resize and close, then sends EOF before Close.
      *
      * # Errors
      *
@@ -40,16 +42,18 @@ export class SshClient {
      */
     connect(opts: object): Promise<object>;
     /**
-     * Bind a JS transport: `{ write(data): void, close?(): void }`.
+     * Bind a JS transport: `{ write(data): boolean, close?(): void }`.
      *
      * Returns `{ push(bytes): bool, closeTransport(): void }`.
      *
-     * `write` is called by russh with outbound SSH bytes and must return
-     * `false` (or throw) to signal a failed transport. `push` returns `false`
-     * when the transport is closed or the 4 MiB inbound buffer would
-     * overflow; the caller may drop those bytes, after which the SSH session
-     * will fail. `closeTransport` marks the transport closed, wakes a pending
-     * read, and invokes the optional JS `close` callback.
+     * `write` is called by russh with outbound SSH bytes. It must accept or
+     * synchronously enqueue the complete buffer and return `false` (or throw)
+     * when the transport cannot accept it; promises are not awaited here.
+     * `push` returns `false` once the transport is closed or the 4 MiB
+     * inbound buffer would overflow. Overflow is fatal: the transport is
+     * closed and the SSH session fails rather than losing bytes.
+     * `closeTransport` marks the transport closed, wakes a pending read, and
+     * invokes the optional JS `close` callback at most once.
      *
      * # Errors
      *
@@ -71,10 +75,9 @@ export interface InitOutput {
     readonly sshclient_create_transport: (a: number, b: any) => [number, number, number];
     readonly sshclient_new: () => number;
     readonly ring_core_0_17_14__bn_mul_mont: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
-    readonly wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___alloc_508e33bd5656020b___string__String__bool__true_: (a: number, b: number, c: number, d: number) => number;
     readonly wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___wasm_bindgen_e338fe062d2237ca___JsValue__core_ed718c3d60ebd546___result__Result_____wasm_bindgen_e338fe062d2237ca___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined_______true_: (a: number, b: number, c: number, d: number) => void;
-    readonly wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined_______true__8: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined_______true__7: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Uint8Array__bool__true_: (a: number, b: number, c: any) => number;
     readonly wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke_______true_: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

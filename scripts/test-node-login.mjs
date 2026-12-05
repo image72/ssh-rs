@@ -11,12 +11,13 @@ const host = process.env.SSH_HOST ?? "127.0.0.1";
 const port = Number(process.env.SSH_PORT ?? 22);
 const username = process.env.SSH_USER ?? process.env.USER;
 const timeoutMs = Number(process.env.SSH_TIMEOUT_MS ?? 15_000);
+const connectTimeoutMs = Number(process.env.SSH_CONNECT_TIMEOUT_MS ?? Math.min(timeoutMs, 15_000));
 const expectedHostKey = process.env.SSH_HOST_KEY?.trim();
 const password = process.env.SSH_PASSWORD;
 const privateKeyPath = process.env.SSH_PRIVATE_KEY_PATH;
 const markerSuffix = `${process.pid}__`;
 const marker = `__SSH_RS_LOGIN_OK_${markerSuffix}`;
-const command = `${process.env.SSH_COMMAND ?? "uname -srm"}; printf '%s%s\\n' '__SSH_RS_LOGIN_OK_' '${markerSuffix}'; exit`;
+const command = `${process.env.SSH_COMMAND ?? "uname -srm"}; printf '%s%s\\n' '__SSH_RS_LOGIN_OK_' '${markerSuffix}'`;
 
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
 	throw new Error(`invalid SSH_PORT: ${process.env.SSH_PORT}`);
@@ -49,9 +50,13 @@ class NodeByteStream {
 	constructor(socket) {
 		this.socket = socket;
 		this.onTcpData = null;
+		this.onEnd = null;
+		this.onClose = null;
 		socket.on("data", (chunk) => {
 			this.onTcpData?.(new Uint8Array(chunk));
 		});
+		socket.on("end", () => this.onEnd?.());
+		socket.on("close", (hadError) => this.onClose?.(hadError ? { error: new Error("socket closed") } : {}));
 	}
 
 	write(data) {
@@ -68,7 +73,9 @@ const socket = await openSocket();
 const stream = new NodeByteStream(socket);
 let output = "";
 let settled = false;
+let doneCount = 0;
 let finish;
+let closedResolve;
 const login = new Promise((resolve, reject) => {
 	finish = (error) => {
 		if (settled) return;
@@ -76,6 +83,9 @@ const login = new Promise((resolve, reject) => {
 		if (error) reject(error);
 		else resolve();
 	};
+});
+const closed = new Promise((resolve) => {
+	closedResolve = resolve;
 });
 const timer = setTimeout(() => finish(new Error(`SSH login timed out after ${timeoutMs} ms`)), timeoutMs);
 
@@ -88,8 +98,10 @@ try {
 		password,
 		privateKey,
 		privateKeyPassphrase: process.env.SSH_PRIVATE_KEY_PASSPHRASE,
-		onHostKey(fingerprint) {
-			console.log(`host key: ${fingerprint}`);
+			connectTimeoutMs,
+		onHostKey(fingerprint, algorithm) {
+			console.log(`host key: ${fingerprint} (${algorithm})`);
+			if (!algorithm.startsWith("ssh-")) finish(new Error(`unexpected host key algorithm: ${algorithm}`));
 			if (expectedHostKey && fingerprint.split(/\s+/)[0] !== expectedHostKey.split(/\s+/)[0]) {
 				console.error(`host key mismatch: expected ${expectedHostKey}`);
 				return false;
@@ -107,6 +119,8 @@ try {
 			finish(new Error(`ssh-rs: ${message}`));
 		},
 		onDone() {
+			doneCount++;
+			closedResolve();
 			if (!settled) finish(new Error("SSH channel closed before the test marker was received"));
 		},
 	});
@@ -114,7 +128,19 @@ try {
 	session.write(`${command}\n`);
 	await login;
 	session.close();
+	session.close();
+	await Promise.race([
+		closed,
+		new Promise((_, reject) => setTimeout(() => reject(new Error("SSH close did not finish within 5 s")), 5_000)),
+	]);
+	if (doneCount !== 1) throw new Error(`onDone called ${doneCount} times`);
+	if (stream.onTcpData !== null || stream.onEnd !== null || stream.onClose !== null) {
+		throw new Error("SSH bridge did not restore the stream callbacks");
+	}
 	console.log(`\nPASS ${username}@${host}:${port} via ssh-rs`);
+} catch (error) {
+	console.error(`\nFAIL ${username}@${host}:${port}: ${error?.message ?? error}`);
+	process.exitCode = 1;
 } finally {
 	clearTimeout(timer);
 	socket.destroy();

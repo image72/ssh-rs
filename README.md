@@ -3,9 +3,9 @@
 
 # ssh-rs
 
-Browser SSH over WebAssembly: <https://github.com/image72/ssh-rs>.
+Browser and Node.js SSH over WebAssembly: <https://github.com/image72/ssh-rs>.
 
-`ssh-rs` is a browser SSH client: a small Rust crate built with
+`ssh-rs` is a browser and Node.js SSH client: a small Rust crate built with
 `wasm-bindgen` around [`russh`](https://crates.io/crates/russh) 0.65.4.
 JavaScript owns the byte transport; Rust owns the SSH handshake,
 authentication, PTY and shell channel. The engine is transport-agnostic: the
@@ -15,6 +15,20 @@ recommended adapter is `TailscaleTcpStream` from `@unkernel/tailscale/tcp`
 The transport is exposed to `russh` as a `tokio` `AsyncRead + AsyncWrite`
 adapter, so partial reads keep byte order and the handshake can start before
 all bytes have arrived. Each `SshClient` is an independent connection.
+
+## Runtime support
+
+`ssh-rs` runs in modern browsers and Node.js 24+; the minimum supported
+Node.js version is **24**.
+
+| Runtime | Wasm loading | Requirements |
+| --- | --- | --- |
+| Modern browser | `fetch()` of `ssh_bg.wasm` next to the bundled page | WebAssembly, `fetch`, `TextDecoder`; the bundler must emit or copy `ssh_bg.wasm` |
+| Node.js 24+ | `fs/promises` reads the `file:` URL | ESM; no HTTP server or native addon is needed for the engine |
+
+The browser demo is a browser-only page (DOM + WTerm); the `ssh-rs` package
+itself has no DOM dependency and works in both runtimes through the same
+`connectSshRust()` / `createSshClient()` API.
 
 <details>
 <summary><strong>SSH support summary</strong> (russh 0.65.4)</summary>
@@ -38,6 +52,8 @@ all bytes have arrived. Each `SshClient` is an independent connection.
 ```ts
 interface SshByteStream {
   onTcpData: ((data: Uint8Array) => void) | null;
+  onEnd?: (() => void) | null;          // peer sent FIN/EOF
+  onClose?: ((event?: { error?: Error }) => void) | null;
   write(data: Uint8Array): unknown;
   close(): unknown;
 }
@@ -45,6 +61,10 @@ interface SshByteStream {
 
 `TailscaleTcpStream` from `@unkernel/tailscale/tcp` is the recommended
 implementation. The SSH package does not import the Tailscale client.
+`connectSshRust()` replaces `onTcpData`, `onEnd` and `onClose` while the
+session is active, restores the previous handlers on every exit path, and uses
+EOF/close to wake Rust. A stream that never reports EOF still fails through
+`connectTimeoutMs`.
 
 ## Install
 
@@ -78,6 +98,11 @@ In Node.js a `file:` URL is read with `fs/promises`; in browsers the same URL
 is fetched with `cache: "no-store"`. A bundler must still copy or emit
 `ssh_bg.wasm`; these default paths only work if the file is present.
 
+The first successful load owns the module. Reusing the default is always
+allowed; passing a different explicit `wasmUrl` afterwards throws instead of
+calling `initSync()` twice with conflicting module-level state. A failed load
+is not cached, so it can be retried.
+
 Pass `wasmUrl` only when the wasm lives somewhere else, such as a CDN, a
 renamed asset, or a custom asset directory:
 
@@ -104,7 +129,8 @@ npm run build
 ```
 
 In the unkernel workspace, `npm run demo:ssh` (or `npm run build -w ssh-rs`)
-does the same and copies the result into the demo.
+builds the engine; `npm run demo:build` copies the wasm into the demo
+directory.
 
 The script (`build.sh`) needs:
 
@@ -112,8 +138,12 @@ The script (`build.sh`) needs:
 - `wasm-bindgen` CLI **0.2.x** (the same minor version as the
   `wasm-bindgen` crate; `cargo install wasm-bindgen-cli --version 0.2.126`),
 - Zig 0.17+ for the C toolchain (`ring` has no wasm32 C library otherwise),
-- optionally `brotli` and `gzip`; `demo/serve.mjs` serves the compressed copy
-  when the browser accepts it.
+- `brotli` and `gzip` for the compressed artifacts; `npm run check` and
+  releases validate both. Without them the build still produces the raw wasm
+  and `demo/serve.mjs` falls back to it.
+
+Cargo is invoked with `--locked`, so `rust/Cargo.lock` is the dependency
+record for the wasm engine.
 
 It writes `dist/`:
 
@@ -123,10 +153,10 @@ It writes `dist/`:
 | `ssh_bg.wasm` | the SSH engine |
 | `ssh_bg.wasm.br` / `.gz` | pre-compressed payloads |
 
-In the unkernel workspace, `npm run demo:build` copies these into `demo/dist/`
-and bundles the page. The wasm is fetched with `cache: "no-store"`; always
-rebuild the `.br`/`.gz` files when the wasm changes, otherwise `serve.mjs`
-sends the stale compressed copy first.
+In the unkernel workspace, `npm run demo:build` copies the wasm into
+`demo/dist/` and bundles the page. The wasm is fetched with
+`cache: "no-store"`; always rebuild the `.br`/`.gz` files when the wasm
+changes, otherwise `serve.mjs` sends the stale compressed copy first.
 
 ## Node.js login test
 
@@ -148,7 +178,8 @@ Optional variables: `SSH_HOST` (default `127.0.0.1`), `SSH_PORT` (default
 `22`), `SSH_HOST_KEY` (expected SHA-256 fingerprint), `SSH_COMMAND`
 (default `uname -srm`) and `SSH_TIMEOUT_MS` (default `15000`). The script
 prints the server host-key fingerprint and exits non-zero unless the remote
-shell prints a success marker.
+shell prints a success marker. It also verifies that `close()` is idempotent,
+`onDone` runs once, and the bridge restores the stream's original callbacks.
 
 ## Release
 
@@ -192,7 +223,7 @@ const session = await connectSshRust({
   password: "…",              // or privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----…"
   cols: 80,
   rows: 24,
-  onHostKey(fingerprint) {
+  onHostKey(fingerprint, algorithm) {
     // Synchronous: return true only for a key the user trusts.
     return localStorage.getItem("host-key") === fingerprint;
   },
@@ -225,7 +256,9 @@ Options:
 | `privateKey` | `string` | OpenSSH/PEM private key; optional |
 | `privateKeyPassphrase` | `string` | optional key passphrase |
 | `cols`, `rows` | `number` | initial PTY size (defaults 80×24) |
-| `onHostKey` | `(fp: string) => boolean` | **synchronous**; returning false rejects the key |
+| `connectTimeoutMs` | `number` | handshake/authentication timeout (default 20000) |
+| `closeTimeoutMs` | `number` | bounded wait for channel teardown (default 3000) |
+| `onHostKey` | `(fp: string, algorithm: string) => boolean` | **synchronous**; returning false rejects the key |
 | `onData` | `(bytes: Uint8Array) => void` | PTY output |
 | `onError` | `(message: string) => void` | channel/transport errors |
 | `onConnected` | `() => void` | called after authentication + shell are ready |
@@ -236,13 +269,17 @@ when `wasmUrl` is needed.
 
 The returned session has:
 
-- `write(text | bytes): boolean` — queue stdin; `false` means the 64-entry
-  queue is full (the keystroke was dropped).
+- `write(text | bytes): boolean` — queue stdin; strings are UTF-8 encoded once,
+  bytes are passed through unchanged. `false` means the input was rejected.
 - `resize(rows, cols): void` — send `window-change`; this is `rows, cols`,
   not `cols, rows`.
-- `close(): void` — close the SSH channel and the TCP stream.
+- `close(): void` — idempotently send SSH EOF and Close, then close the TCP
+  stream after `onDone` or `closeTimeoutMs`.
 - `stream` — the `TailscaleTcpStream`, so callers can remove it from their
   connection table.
+
+`onDone` is called at most once. Calling `close()` twice is safe, and the
+bridge restores the stream's original callbacks after teardown.
 
 ### Low level: `SshClient`
 
@@ -257,7 +294,9 @@ const client = await createSshClient();
 
 // 1. Bind the byte transport. JS must push inbound bytes into this object.
 const transport = client.create_transport({
-  write: (bytes) => tcp.write(bytes),   // Rust -> peer
+  // Must synchronously accept or enqueue the whole buffer and return false
+  // when it cannot. Promises are not awaited by russh's AsyncWrite path.
+  write: (bytes) => outbound.enqueue(bytes),
   close: () => tcp.close(),             // Rust closed the transport
 });
 tcp.onTcpData = (bytes) => transport.push(bytes); // peer -> Rust
@@ -269,14 +308,17 @@ const session = await client.connect({
   onHostKey, onData, onError, onDone,
 });
 
-session.read("ls\n");       // returns false when the stdin queue is full
+session.read(new TextEncoder().encode("ls\n"));
 session.resize(rows, cols); // rows first
-session.close();
+session.close();            // sends EOF then Close on the writer task
+// The `onDone` callback runs at most once. Close the byte transport after it
+// fires, or after your own teardown timeout.
 transport.closeTransport();
 ```
 
 `transport.push(bytes)` returns `false` if the transport is closed or the
-4 MiB inbound buffer would overflow. `connect()` throws if
+4 MiB inbound buffer would overflow. Overflow is fatal: the transport is
+closed so the SSH session cannot continue with missing bytes. `connect()` throws if
 `create_transport()` has not been called, if both credentials are empty, or
 if the host key callback rejects the server key.
 
@@ -286,9 +328,13 @@ initialization for you; see [Wasm loading](#wasm-loading).
 
 ## Host key verification
 
-`onHostKey` receives OpenSSH's `SHA256:<base64> <type>` fingerprint (for
-example `SHA256:OZAF… ed25519`). It is called **synchronously during the
-handshake**, so it cannot await a dialog. The demo pattern is:
+`onHostKey` receives OpenSSH's `SHA256:<base64> <short type>` display
+fingerprint (for example `SHA256:OZAF… ed25519`) and a second
+`algorithm` argument with the full server key algorithm name (including its
+`ssh-` prefix when present). The fingerprint is the stable display/pinning
+value; use `algorithm` when you need the protocol name. It is called
+**synchronously during the handshake**, so it cannot await a dialog. The demo
+pattern is:
 
 1. return `true` if the fingerprint matches the pinned value;
 2. otherwise remember `{ storageKey, fingerprint }` and return `false`;
@@ -304,12 +350,12 @@ secret; it is public identity data, not a password.
 The engine tries, in order:
 
 1. password authentication (`password`);
-2. keyboard-interactive, answering prompts whose text contains
-   `password` with the same password;
+2. keyboard-interactive, only when the server no longer offers password and
+   answers prompts whose text contains `password` with the same password;
 3. public-key authentication (`privateKey`, optional passphrase).
 
-The demo's password field is cleared after a successful connection; do not
-persist passwords.
+The demo's password and key-passphrase fields are cleared after a successful
+connection; do not persist secrets.
 
 ## Limitations
 
@@ -320,7 +366,15 @@ persist passwords.
   expose them.
 - The host-key callback is synchronous by design (it runs inside russh's
   handshake).
-- Inbound bytes are buffered up to 4 MiB; stdin is a 64-chunk queue.
+- Handshake and authentication time out after `connectTimeoutMs` (default
+  20 s); the transport is closed so a server that keeps the socket open after
+  rejecting credentials cannot leave the session pending.
+- Inbound bytes are buffered up to 4 MiB; overflow fails and closes the
+  session instead of dropping SSH stream bytes.
+- Outbound bytes use a bounded 4 MiB JS queue; overflow fails the session.
+  stdin is a separate 64-chunk queue.
+- One writer task serializes data, resize and close; close sends SSH EOF,
+  then Close, and `onDone` is emitted once.
 
 ## Layout
 

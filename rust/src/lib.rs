@@ -18,12 +18,8 @@
 //! Inbound bytes must be pushed while [`SshClient::connect`] is still awaiting
 //! the handshake; the JS bridge installs `tcp.onTcpData` before calling it.
 
-// SAFETY: the transport's Mutex<T> state holds only js_sys handles; wasm32 is
-// single-threaded, and russh's Send bounds are satisfied vacuously on this
-// target.
-unsafe impl Send for TransportState {}
-
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -34,7 +30,7 @@ use base64::Engine as _;
 use js_sys::Uint8Array;
 use russh::client::{self, AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::{self, PrivateKeyWithHashAlg, PublicKeyBase64, PublicKeyOrCertificate};
-use russh::{Channel, ChannelMsg};
+use russh::{Channel, ChannelMsg, MethodKind};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
@@ -50,19 +46,37 @@ type Result<T> = std::result::Result<T, JsError>;
 // JS <-> tokio stream
 // ---------------------------------------------------------------------------
 
-/// Ordered inbound queue plus the JS callbacks used by [`JsTransport`].
+/// Ordered inbound chunks plus teardown state. This type deliberately contains
+/// no JS handles, so `JsTransport` is `Send` without an unsafe impl.
 struct TransportState {
-    write: js_sys::Function,
-    close: Option<js_sys::Function>,
-    queue: VecDeque<u8>,
+    queue: VecDeque<Vec<u8>>,
+    queued: usize,
     waker: Option<Waker>,
     closed: bool,
+    failure: Option<String>,
+    close_notified: bool,
+}
+
+struct TransportCallbacks {
+    write: js_sys::Function,
+    close: Option<js_sys::Function>,
+}
+
+#[derive(Default)]
+struct CallbackTable {
+    next_id: u64,
+    entries: HashMap<u64, TransportCallbacks>,
+}
+
+thread_local! {
+    static TRANSPORT_CALLBACKS: RefCell<CallbackTable> = RefCell::new(CallbackTable::default());
 }
 
 /// Shared state for the JS side (`push`/`closeTransport`) and the tokio
-/// adapter. wasm32 is single-threaded; the mutex only serializes access from
-/// closures and futures.
+/// adapter. The mutex only protects short, non-awaiting critical sections;
+/// JS callbacks are looked up through a thread-local registry.
 struct SharedTransport {
+    callbacks: u64,
     state: Mutex<TransportState>,
 }
 
@@ -81,10 +95,24 @@ impl AsyncRead for JsTransport {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let mut st = self.shared.state.lock().unwrap();
+        if let Some(failure) = st.failure.as_deref() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Other,
+                failure.to_string(),
+            )));
+        }
         if !st.queue.is_empty() {
-            let n = st.queue.len().min(buf.remaining());
-            let chunk: Vec<u8> = st.queue.drain(..n).collect();
-            buf.put_slice(&chunk);
+            while buf.remaining() > 0 {
+                let Some(chunk) = st.queue.pop_front() else {
+                    break;
+                };
+                let n = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..n]);
+                st.queued -= n;
+                if n < chunk.len() {
+                    st.queue.push_front(chunk[n..].to_vec());
+                }
+            }
             return Poll::Ready(Ok(()));
         }
         if st.closed {
@@ -101,24 +129,15 @@ impl AsyncWrite for JsTransport {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let write = {
+        {
             let st = self.shared.state.lock().unwrap();
             if st.closed {
                 return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed")));
             }
-            st.write.clone()
-        };
-        let arr = Uint8Array::from(buf);
-        let result = write.call1(&JsValue::NULL, &arr.into());
-        match result {
-            Ok(v) if v.as_bool() == Some(false) => {
-                Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, "transport write failed")))
-            }
-            Ok(_) => Poll::Ready(Ok(buf.len())),
-            Err(e) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("transport write: {}", js_error(&e)),
-            ))),
+        }
+        match call_transport_write(self.shared.callbacks, buf) {
+            Ok(()) => Poll::Ready(Ok(buf.len())),
+            Err(message) => Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, message))),
         }
     }
 
@@ -127,43 +146,130 @@ impl AsyncWrite for JsTransport {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.shared.close();
+        self.shared.close(None);
         Poll::Ready(Ok(()))
     }
 }
 
 impl SharedTransport {
-    /// Append inbound bytes. Returns `false` when the transport is closed or
-    /// the 4 MiB buffer would overflow.
+    /// Append inbound bytes. An overflow is a fatal stream error, not a
+    /// droppable warning: the queue is marked failed and the JS transport is
+    /// closed so the SSH session cannot continue with missing bytes.
     fn push(&self, bytes: &[u8]) -> bool {
-        let mut st = self.state.lock().unwrap();
-        if st.closed || st.queue.len() + bytes.len() > MAX_READ_BUFFER {
-            return false;
-        }
-        st.queue.extend(bytes);
-        if let Some(w) = st.waker.take() {
-            w.wake();
-        }
-        true
-    }
-
-    /// Mark the transport closed, wake a pending read, and call the JS
-    /// `close` callback once.
-    fn close(&self) {
-        let close_fn = {
+        let overflowed = {
             let mut st = self.state.lock().unwrap();
             if st.closed {
-                return;
+                return false;
             }
-            st.closed = true;
-            if let Some(w) = st.waker.take() {
-                w.wake();
+            if st.queued + bytes.len() > MAX_READ_BUFFER {
+                st.failure = Some("inbound transport buffer overflow".to_string());
+                st.closed = true;
+                if let Some(w) = st.waker.take() {
+                    w.wake();
+                }
+                true
+            } else {
+                if !bytes.is_empty() {
+                    st.queue.push_back(bytes.to_vec());
+                    st.queued += bytes.len();
+                }
+                if let Some(w) = st.waker.take() {
+                    w.wake();
+                }
+                false
             }
-            st.close.take()
         };
-        if let Some(f) = close_fn {
-            let _ = f.call0(&JsValue::NULL);
+        if overflowed {
+            self.close(Some("inbound transport buffer overflow".to_string()));
         }
+        !overflowed
+    }
+
+    /// Mark the transport closed, wake a pending read, and invoke the JS close
+    /// callback at most once.
+    fn close(&self, failure: Option<String>) {
+        let should_notify = {
+            let mut st = self.state.lock().unwrap();
+            if !st.closed {
+                st.closed = true;
+                if st.failure.is_none() {
+                    st.failure = failure;
+                }
+                if let Some(w) = st.waker.take() {
+                    w.wake();
+                }
+            }
+            if st.close_notified {
+                false
+            } else {
+                st.close_notified = true;
+                true
+            }
+        };
+        if should_notify {
+            call_transport_close(self.callbacks);
+        }
+    }
+}
+
+impl Drop for SharedTransport {
+    fn drop(&mut self) {
+        TRANSPORT_CALLBACKS.with(|callbacks| {
+            callbacks.borrow_mut().entries.remove(&self.callbacks);
+        });
+    }
+}
+
+fn register_transport_callbacks(write: js_sys::Function, close: Option<js_sys::Function>) -> u64 {
+    TRANSPORT_CALLBACKS.with(|callbacks| {
+        let mut callbacks = callbacks.borrow_mut();
+        callbacks.next_id = callbacks.next_id.wrapping_add(1).max(1);
+        let id = callbacks.next_id;
+        callbacks
+            .entries
+            .insert(id, TransportCallbacks { write, close });
+        id
+    })
+}
+
+fn call_transport_write(id: u64, bytes: &[u8]) -> std::result::Result<(), String> {
+    let write = TRANSPORT_CALLBACKS
+        .with(|callbacks| {
+            callbacks
+                .borrow()
+                .entries
+                .get(&id)
+                .map(|cb| cb.write.clone())
+        })
+        .ok_or_else(|| "transport callbacks were released".to_string())?;
+    let arr = Uint8Array::from(bytes);
+    match write.call1(&JsValue::NULL, &arr.into()) {
+        Ok(value) if is_thenable(&value) => {
+            Err("transport write must enqueue synchronously and return a boolean".to_string())
+        }
+        Ok(value) if value.as_bool() == Some(false) => Err("transport write failed".to_string()),
+        Ok(_) => Ok(()),
+        Err(error) => Err(format!("transport write: {}", js_error(&error))),
+    }
+}
+
+fn is_thenable(value: &JsValue) -> bool {
+    value.is_object()
+        && js_sys::Reflect::get(value, &JsValue::from_str("then"))
+            .ok()
+            .is_some_and(|then| then.is_function())
+}
+
+fn call_transport_close(id: u64) {
+    let close = TRANSPORT_CALLBACKS.with(|callbacks| {
+        callbacks
+            .borrow()
+            .entries
+            .get(&id)
+            .and_then(|cb| cb.close.clone())
+    });
+    if let Some(close) = close {
+        let _ = close.call0(&JsValue::NULL);
     }
 }
 
@@ -184,10 +290,14 @@ impl Handler for SshHandler {
         server_public_key: &PublicKeyOrCertificate,
     ) -> impl std::future::Future<Output = std::result::Result<bool, Self::Error>> + Send {
         // Sync JS callback: accepted decides before this future is awaited.
-        let fp = fingerprint(server_public_key);
+        let (fp, algorithm) = host_key_info(server_public_key);
         let accepted = match &self.on_host_key {
             Some(cb) => {
-                let result = cb.call1(&JsValue::NULL, &JsValue::from_str(&fp));
+                let result = cb.call2(
+                    &JsValue::NULL,
+                    &JsValue::from_str(&fp),
+                    &JsValue::from_str(&algorithm),
+                );
                 result.ok().and_then(|v| v.as_bool()).unwrap_or(false)
             }
             None => false,
@@ -196,15 +306,15 @@ impl Handler for SshHandler {
     }
 }
 
-/// OpenSSH-compatible fingerprint: `SHA256:<base64-no-pad> <key type>`.
-fn fingerprint(key: &PublicKeyOrCertificate) -> String {
+/// OpenSSH-compatible fingerprint plus the full algorithm name.
+fn host_key_info(key: &PublicKeyOrCertificate) -> (String, String) {
     let bytes = key.public_key().public_key_bytes();
     let digest = Sha256::digest(&bytes);
     // Match Go's RawStdEncoding (no '=' padding) and OpenSSH's key type string.
     let encoded = B64.encode(digest);
     let algo = key.public_key().algorithm().to_string();
     let key_type = algo.split_once('-').map(|(_, rest)| rest).unwrap_or(&algo);
-    format!("SHA256:{} {}", encoded, key_type)
+    (format!("SHA256:{} {}", encoded, key_type), algo)
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +362,43 @@ fn emit_str(fn_opt: &Option<js_sys::Function>, message: &str) {
     }
 }
 
+enum WriterCommand {
+    Resize { rows: u32, cols: u32 },
+    Close,
+}
+
+struct Completion {
+    finished: bool,
+    on_done: Option<js_sys::Function>,
+    on_error: Option<js_sys::Function>,
+}
+
+/// Emit `onError` (when present) and `onDone` at most once across the reader
+/// and writer tasks.
+fn finish_session(completion: &Arc<Mutex<Completion>>, error: Option<String>) {
+    let (on_error, on_done) = {
+        let mut completion = completion.lock().unwrap();
+        if completion.finished {
+            return;
+        }
+        completion.finished = true;
+        (
+            if error.is_some() {
+                completion.on_error.take()
+            } else {
+                None
+            },
+            completion.on_done.take(),
+        )
+    };
+    if let Some(message) = error {
+        emit_str(&on_error, &message);
+    }
+    if let Some(done) = on_done {
+        let _ = done.call0(&JsValue::NULL);
+    }
+}
+
 #[wasm_bindgen]
 /// One browser SSH client. Create a transport with
 /// [`SshClient::create_transport`], then connect with [`SshClient::connect`].
@@ -267,16 +414,18 @@ impl SshClient {
         SshClient { shared: None }
     }
 
-    /// Bind a JS transport: `{ write(data): void, close?(): void }`.
+    /// Bind a JS transport: `{ write(data): boolean, close?(): void }`.
     ///
     /// Returns `{ push(bytes): bool, closeTransport(): void }`.
     ///
-    /// `write` is called by russh with outbound SSH bytes and must return
-    /// `false` (or throw) to signal a failed transport. `push` returns `false`
-    /// when the transport is closed or the 4 MiB inbound buffer would
-    /// overflow; the caller may drop those bytes, after which the SSH session
-    /// will fail. `closeTransport` marks the transport closed, wakes a pending
-    /// read, and invokes the optional JS `close` callback.
+    /// `write` is called by russh with outbound SSH bytes. It must accept or
+    /// synchronously enqueue the complete buffer and return `false` (or throw)
+    /// when the transport cannot accept it; promises are not awaited here.
+    /// `push` returns `false` once the transport is closed or the 4 MiB
+    /// inbound buffer would overflow. Overflow is fatal: the transport is
+    /// closed and the SSH session fails rather than losing bytes.
+    /// `closeTransport` marks the transport closed, wakes a pending read, and
+    /// invokes the optional JS `close` callback at most once.
     ///
     /// # Errors
     ///
@@ -290,13 +439,16 @@ impl SshClient {
             .ok()
             .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
 
+        let callbacks = register_transport_callbacks(write, close);
         let shared = Arc::new(SharedTransport {
+            callbacks,
             state: Mutex::new(TransportState {
-                write,
-                close,
                 queue: VecDeque::new(),
+                queued: 0,
                 waker: None,
                 closed: false,
+                failure: None,
+                close_notified: false,
             }),
         });
         self.shared = Some(shared.clone());
@@ -309,7 +461,7 @@ impl SshClient {
 
         let shared2 = self.shared.clone().unwrap();
         let close_transport = Closure::wrap(Box::new(move || {
-            shared2.close();
+            shared2.close(None);
         }) as Box<dyn FnMut()>);
 
         let api = js_sys::Object::new();
@@ -333,7 +485,7 @@ impl SshClient {
     /// | `privateKey` | string | OpenSSH/PEM private key |
     /// | `privateKeyPassphrase` | string | optional key passphrase |
     /// | `cols`, `rows` | number | initial PTY size (default 80×24) |
-    /// | `onHostKey` | `(fp) => boolean` | synchronous host-key decision |
+    /// | `onHostKey` | `(fp, algorithm) => boolean` | synchronous host-key decision |
     /// | `onData` | `(bytes) => void` | PTY output |
     /// | `onError` | `(message) => void` | channel/transport errors |
     /// | `onDone` | `() => void` | channel closed |
@@ -343,8 +495,10 @@ impl SshClient {
     /// (the JS bridge normalizes it to `host key rejected`). The rejected
     /// connection is unusable; the caller must open a new transport and retry.
     ///
-    /// Resolves to `{ read(s): bool, resize(rows, cols): void, close(): void }`.
-    /// `read` returns `false` when the 64-entry stdin queue is full.
+    /// Resolves to `{ read(bytes): bool, resize(rows, cols): void, close(): void }`.
+    /// `read` accepts a `Uint8Array` and returns `false` when the 64-entry
+    /// stdin queue is full or the channel is closing. A single writer task
+    /// serializes stdin, resize and close, then sends EOF before Close.
     ///
     /// # Errors
     ///
@@ -368,7 +522,9 @@ impl SshClient {
         let on_done = get_fn(&opts, "onDone");
 
         if password.is_empty() && private_key.is_empty() {
-            return Err(JsError::new("no credentials: password or private key required"));
+            return Err(JsError::new(
+                "no credentials: password or private key required",
+            ));
         }
 
         let config = Arc::new(client::Config::default());
@@ -376,7 +532,7 @@ impl SshClient {
         let mut handle: Handle<SshHandler> =
             client::connect_stream(config, JsTransport { shared }, handler)
                 .await
-                .map_err(|e| { JsError::new(&format!("ssh connect: {}", e)) })?;
+                .map_err(|e| JsError::new(&format!("ssh connect: {}", e)))?;
 
         let mut authenticated = false;
         if !password.is_empty() {
@@ -384,15 +540,33 @@ impl SshClient {
                 .authenticate_password(username.clone(), password.clone())
                 .await
                 .map_err(|e| JsError::new(&format!("auth password: {}", e)))?;
-            authenticated = matches!(r, AuthResult::Success);
-            if !authenticated {
+            let mut try_keyboard_interactive = false;
+            match r {
+                AuthResult::Success => authenticated = true,
+                AuthResult::Failure {
+                    remaining_methods, ..
+                } => {
+                    // Some servers keep the socket open after a wrong password
+                    // and wait for another method. Only try keyboard-interactive
+                    // when password authentication is no longer offered, so a
+                    // plain password rejection fails immediately.
+                    try_keyboard_interactive = remaining_methods
+                        .contains(&MethodKind::KeyboardInteractive)
+                        && !remaining_methods.contains(&MethodKind::Password);
+                }
+            }
+            if !authenticated && try_keyboard_interactive {
                 authenticated = keyboard_interactive(&mut handle, &username, &password).await?;
             }
         }
         if !authenticated && !private_key.is_empty() {
             let key = keys::decode_secret_key(
                 &private_key,
-                if passphrase.is_empty() { None } else { Some(&passphrase) },
+                if passphrase.is_empty() {
+                    None
+                } else {
+                    Some(&passphrase)
+                },
             )
             .map_err(|e| JsError::new(&format!("private key: {}", e)))?;
             let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
@@ -419,61 +593,120 @@ impl SshClient {
             .await
             .map_err(|e| JsError::new(&format!("shell: {}", e)))?;
 
-        // The channel is not cloneable; split it and share the write half
-        // behind a mutex so stdin, resize and close can all send on it.
+        // Split the channel and give the write half to one task. Data, resize
+        // and close are ordered there, so no synchronous mutex is held across
+        // an await and no two tasks race to write the channel.
         let (mut reader, writer) = channel.split();
-        let writer = Arc::new(Mutex::new(writer));
-
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(64);
-        let writer_loop = writer.clone();
-        let on_done2 = on_done.clone();
-        let on_error2 = on_error.clone();
+        let (control_tx, mut control_rx) = mpsc::channel::<WriterCommand>(8);
+        let closing = Arc::new(Mutex::new(false));
+        let completion = Arc::new(Mutex::new(Completion {
+            finished: false,
+            on_done,
+            on_error,
+        }));
+
+        let completion_writer = completion.clone();
         spawn_local(async move {
             loop {
                 tokio::select! {
-                    msg = reader.wait() => {
-                        match msg {
-                            Some(ChannelMsg::Data { data }) => emit(&on_data, &data),
-                            Some(ChannelMsg::ExtendedData { data, .. }) => emit(&on_data, &data),
-                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-                            _ => {}
+                    biased;
+                    command = control_rx.recv() => {
+                        match command {
+                            Some(WriterCommand::Resize { rows, cols }) => {
+                                if let Err(error) = writer.window_change(cols, rows, 0, 0).await {
+                                    finish_session(
+                                        &completion_writer,
+                                        Some(format!("ssh resize: {}", error)),
+                                    );
+                                    return;
+                                }
+                            }
+                            Some(WriterCommand::Close) | None => {
+                                let _ = writer.eof().await;
+                                let _ = writer.close().await;
+                                finish_session(&completion_writer, None);
+                                return;
+                            }
                         }
                     }
                     data = stdin_rx.recv() => {
                         match data {
                             Some(bytes) => {
-                                if let Err(e) = writer_loop.lock().unwrap().data_bytes(bytes).await {
-                                    emit_str(&on_error2, &format!("ssh stdin: {}", e));
-                                    break;
+                                if let Err(error) = writer.data_bytes(bytes).await {
+                                    finish_session(
+                                        &completion_writer,
+                                        Some(format!("ssh stdin: {}", error)),
+                                    );
+                                    return;
                                 }
                             }
-                            None => break,
+                            None => {
+                                let _ = writer.eof().await;
+                                let _ = writer.close().await;
+                                finish_session(&completion_writer, None);
+                                return;
+                            }
                         }
                     }
                 }
             }
-            let _ = writer_loop.lock().unwrap().close().await;
-            emit_str(&on_done2, "");
         });
 
-        let read = Closure::wrap(Box::new(move |s: String| -> bool {
-            stdin_tx.try_send(s.into_bytes()).is_ok()
-        }) as Box<dyn FnMut(String) -> bool>);
+        let completion_reader = completion.clone();
+        let control_reader = control_tx.clone();
+        let on_data_reader = on_data.clone();
+        spawn_local(async move {
+            loop {
+                if completion_reader.lock().unwrap().finished {
+                    break;
+                }
+                match reader.wait().await {
+                    Some(ChannelMsg::Data { data }) => emit(&on_data_reader, &data),
+                    Some(ChannelMsg::ExtendedData { data, .. }) => emit(&on_data_reader, &data),
+                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                    _ => {}
+                }
+            }
+            let _ = control_reader.send(WriterCommand::Close).await;
+            finish_session(&completion_reader, None);
+        });
 
-        let writer2 = writer.clone();
+        let closing_read = closing.clone();
+        let read = Closure::wrap(Box::new(move |data: Uint8Array| -> bool {
+            if *closing_read.lock().unwrap() {
+                return false;
+            }
+            let mut bytes = vec![0u8; data.length() as usize];
+            data.copy_to(&mut bytes);
+            stdin_tx.try_send(bytes).is_ok()
+        }) as Box<dyn FnMut(Uint8Array) -> bool>);
+
+        let closing_resize = closing.clone();
+        let control_resize = control_tx.clone();
         let resize = Closure::wrap(Box::new(move |rows: u32, cols: u32| {
-            let writer3 = writer2.clone();
-            spawn_local(async move {
-                let _ = writer3.lock().unwrap().window_change(cols, rows, 0, 0).await;
-            });
+            if *closing_resize.lock().unwrap() {
+                return;
+            }
+            let _ = control_resize.try_send(WriterCommand::Resize { rows, cols });
         }) as Box<dyn FnMut(u32, u32)>);
 
-        let writer4 = writer.clone();
+        let closing_close = closing.clone();
+        let control_close = control_tx.clone();
         let close = Closure::wrap(Box::new(move || {
-            let writer5 = writer4.clone();
-            spawn_local(async move {
-                let _ = writer5.lock().unwrap().close().await;
-            });
+            {
+                let mut closing = closing_close.lock().unwrap();
+                if *closing {
+                    return;
+                }
+                *closing = true;
+            }
+            let control = control_close.clone();
+            if control.try_send(WriterCommand::Close).is_err() {
+                spawn_local(async move {
+                    let _ = control.send(WriterCommand::Close).await;
+                });
+            }
         }) as Box<dyn FnMut()>);
 
         let api = js_sys::Object::new();

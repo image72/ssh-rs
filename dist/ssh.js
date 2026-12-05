@@ -27,7 +27,7 @@ export class SshClient {
      * | `privateKey` | string | OpenSSH/PEM private key |
      * | `privateKeyPassphrase` | string | optional key passphrase |
      * | `cols`, `rows` | number | initial PTY size (default 80×24) |
-     * | `onHostKey` | `(fp) => boolean` | synchronous host-key decision |
+     * | `onHostKey` | `(fp, algorithm) => boolean` | synchronous host-key decision |
      * | `onData` | `(bytes) => void` | PTY output |
      * | `onError` | `(message) => void` | channel/transport errors |
      * | `onDone` | `() => void` | channel closed |
@@ -37,8 +37,10 @@ export class SshClient {
      * (the JS bridge normalizes it to `host key rejected`). The rejected
      * connection is unusable; the caller must open a new transport and retry.
      *
-     * Resolves to `{ read(s): bool, resize(rows, cols): void, close(): void }`.
-     * `read` returns `false` when the 64-entry stdin queue is full.
+     * Resolves to `{ read(bytes): bool, resize(rows, cols): void, close(): void }`.
+     * `read` accepts a `Uint8Array` and returns `false` when the 64-entry
+     * stdin queue is full or the channel is closing. A single writer task
+     * serializes stdin, resize and close, then sends EOF before Close.
      *
      * # Errors
      *
@@ -52,16 +54,18 @@ export class SshClient {
         return ret;
     }
     /**
-     * Bind a JS transport: `{ write(data): void, close?(): void }`.
+     * Bind a JS transport: `{ write(data): boolean, close?(): void }`.
      *
      * Returns `{ push(bytes): bool, closeTransport(): void }`.
      *
-     * `write` is called by russh with outbound SSH bytes and must return
-     * `false` (or throw) to signal a failed transport. `push` returns `false`
-     * when the transport is closed or the 4 MiB inbound buffer would
-     * overflow; the caller may drop those bytes, after which the SSH session
-     * will fail. `closeTransport` marks the transport closed, wakes a pending
-     * read, and invokes the optional JS `close` callback.
+     * `write` is called by russh with outbound SSH bytes. It must accept or
+     * synchronously enqueue the complete buffer and return `false` (or throw)
+     * when the transport cannot accept it; promises are not awaited here.
+     * `push` returns `false` once the transport is closed or the 4 MiB
+     * inbound buffer would overflow. Overflow is fatal: the transport is
+     * closed and the SSH session fails rather than losing bytes.
+     * `closeTransport` marks the transport closed, wakes a pending read, and
+     * invokes the optional JS `close` callback at most once.
      *
      * # Errors
      *
@@ -110,6 +114,11 @@ function __wbg_get_imports() {
             const ret = typeof(arg0) === 'function';
             return ret;
         },
+        __wbg___wbindgen_is_object_a27215656b807791: function(arg0) {
+            const val = arg0;
+            const ret = typeof(val) === 'object' && val !== null;
+            return ret;
+        },
         __wbg___wbindgen_is_undefined_c05833b95a3cf397: function(arg0) {
             const ret = arg0 === undefined;
             return ret;
@@ -140,6 +149,10 @@ function __wbg_get_imports() {
         }, arguments); },
         __wbg_call_a6e5c5dce5018821: function() { return handleError(function (arg0, arg1, arg2) {
             const ret = arg0.call(arg1, arg2);
+            return ret;
+        }, arguments); },
+        __wbg_call_e3b662382210db98: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+            const ret = arg0.call(arg1, arg2, arg3);
             return ret;
         }, arguments); },
         __wbg_getRandomValues_cc7f052a444bb2ce: function() { return handleError(function (arg0, arg1) {
@@ -190,7 +203,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined_______true__8(a, state0.b, arg0, arg1);
+                        return wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined_______true__7(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -240,7 +253,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_cast_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 85, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 83, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___wasm_bindgen_e338fe062d2237ca___JsValue__core_ed718c3d60ebd546___result__Result_____wasm_bindgen_e338fe062d2237ca___JsError___true_);
             return ret;
         },
@@ -250,21 +263,16 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_cast_0000000000000003: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [String], shim_idx: 6, ret: Boolean, inner_ret: Some(Boolean) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___alloc_508e33bd5656020b___string__String__bool__true_);
-            return ret;
-        },
-        __wbindgen_cast_0000000000000004: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [U32, U32], shim_idx: 8, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [U32, U32], shim_idx: 6, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined_______true_);
             return ret;
         },
-        __wbindgen_cast_0000000000000005: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 10, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+        __wbindgen_cast_0000000000000004: function(arg0, arg1) {
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 8, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke_______true_);
             return ret;
         },
-        __wbindgen_cast_0000000000000006: function(arg0, arg1) {
+        __wbindgen_cast_0000000000000005: function(arg0, arg1) {
             // Cast intrinsic for `Ref(String) -> Externref`.
             const ret = getStringFromWasm0(arg0, arg1);
             return ret;
@@ -301,19 +309,12 @@ function wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___wasm_bin
     }
 }
 
-function wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined_______true__8(arg0, arg1, arg2, arg3) {
-    wasm.wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined_______true__8(arg0, arg1, arg2, arg3);
+function wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined_______true__7(arg0, arg1, arg2, arg3) {
+    wasm.wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined_______true__7(arg0, arg1, arg2, arg3);
 }
 
 function wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined_______true_(arg0, arg1, arg2, arg3) {
     wasm.wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined___js_sys_3d48bcb1fd4b9e40___Function_fn_wasm_bindgen_e338fe062d2237ca___JsValue_____wasm_bindgen_e338fe062d2237ca___sys__Undefined_______true_(arg0, arg1, arg2, arg3);
-}
-
-function wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___alloc_508e33bd5656020b___string__String__bool__true_(arg0, arg1, arg2) {
-    const ptr0 = passStringToWasm0(arg2, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.wasm_bindgen_e338fe062d2237ca___convert__closures_____invoke___alloc_508e33bd5656020b___string__String__bool__true_(arg0, arg1, ptr0, len0);
-    return ret !== 0;
 }
 
 const SshClientFinalization = (typeof FinalizationRegistry === 'undefined')
