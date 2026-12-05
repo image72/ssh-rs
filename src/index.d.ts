@@ -18,7 +18,7 @@ export interface SshByteStream {
 export interface SshConnectOptions {
 	/** Open TCP stream carrying SSH bytes. */
 	tcp: SshByteStream;
-	/** wasm location; defaults to `tailscale_ssh_bg.wasm` next to the page. */
+	/** wasm location; `file:` URLs are supported in Node.js. */
 	wasmUrl?: string | URL;
 	/** Remote account name. */
 	username: string;

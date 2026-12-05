@@ -74,6 +74,27 @@ and bundles the page. The wasm is fetched with `cache: "no-store"`; always
 rebuild the `.br`/`.gz` files when the wasm changes, otherwise `serve.mjs`
 sends the stale compressed copy first.
 
+## Node.js login test
+
+The library accepts a `file:` wasm URL in Node.js, so no HTTP server is
+needed for the engine. The test script provides a `node:net` byte stream:
+
+```sh
+SSH_USER=$USER SSH_PRIVATE_KEY_PATH=$HOME/.ssh/id_ed25519 npm run test:login
+```
+
+Password authentication works the same way:
+
+```sh
+SSH_USER=image72 SSH_PASSWORD='...' npm run test:login
+```
+
+Optional variables: `SSH_HOST` (default `127.0.0.1`), `SSH_PORT` (default
+`22`), `SSH_HOST_KEY` (expected SHA-256 fingerprint), `SSH_COMMAND`
+(default `uname -srm`) and `SSH_TIMEOUT_MS` (default `15000`). The script
+prints the server host-key fingerprint and exits non-zero unless the remote
+shell prints a success marker.
+
 ## Release
 
 ```sh

@@ -39,6 +39,7 @@
   "scripts": {
     "build": "sh build.sh",
     "check": "node scripts/check-dist.mjs",
+    "test:login": "node scripts/test-node-login.mjs",
     "pack": "npm run build && npm run check && npm pack --ignore-scripts",
     "prepublishOnly": "npm run pack",
     "release": "node scripts/release.mjs"

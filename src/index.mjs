@@ -60,6 +60,8 @@ const wasmReady = new Map();
  * The wasm is fetched with `cache: "no-store"`: a stale wasm and a fresh
  * `.br` copy are a common source of confusing `wasm-bindgen` errors.
  *
+ * `file:` URLs are read directly in Node.js; browser URLs use `fetch`.
+ *
  * @param {string | URL} url wasm location; defaults to `tailscale_ssh_bg.wasm`
  * next to the page.
  * @returns {Promise<void>}
@@ -69,7 +71,14 @@ function loadWasm(url = "tailscale_ssh_bg.wasm") {
 	let ready = wasmReady.get(key);
 	if (!ready) {
 		ready = (async () => {
-			const bytes = await (await fetch(url, { cache: "no-store" })).arrayBuffer();
+			let bytes;
+			if (url instanceof URL && url.protocol === "file:") {
+				const readFile = globalThis.process?.getBuiltinModule?.("node:fs/promises")?.readFile;
+				if (!readFile) throw new Error("file: wasmUrl requires Node.js 24 or newer");
+				bytes = await readFile(url);
+			} else {
+				bytes = await (await fetch(url, { cache: "no-store" })).arrayBuffer();
+			}
 			initSync({ module: new WebAssembly.Module(bytes) });
 		})();
 		wasmReady.set(key, ready);
