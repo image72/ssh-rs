@@ -53,9 +53,9 @@ try {
 
 	const files = [];
 	for (const name of assets.slice(1, 6)) {
-		const source = name.startsWith("tailscale_") ? join(root, "dist", name) : join(temp, name);
+		const source = join(root, "dist", name);
 		const destination = join(temp, name);
-		if (source !== destination) await writeFile(destination, await readFile(source));
+		await writeFile(destination, await readFile(source));
 		files.push(destination);
 	}
 	files.unshift(packed);
