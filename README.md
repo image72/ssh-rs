@@ -74,6 +74,21 @@ and bundles the page. The wasm is fetched with `cache: "no-store"`; always
 rebuild the `.br`/`.gz` files when the wasm changes, otherwise `serve.mjs`
 sends the stale compressed copy first.
 
+## Release
+
+```sh
+npm run check   # validate dist and the compressed wasm copies
+npm run pack    # rebuild, validate, and create ssh-rs-<version>.tgz
+npm run release # the same, then create/update the GitHub release
+```
+
+`npm publish` runs the same build and validation through `prepublishOnly`.
+Installing from GitHub uses the committed `dist/` files, so it does not need
+Rust, Zig or `wasm-bindgen`.
+
+The GitHub release contains the npm tarball, `wasm-bindgen` glue, the raw wasm,
+its Brotli/Gzip copies and `SHA256SUMS`.
+
 ## Two APIs
 
 ### High level: `connectSshRust()`

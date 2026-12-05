@@ -77,7 +77,9 @@ if command -v brotli >/dev/null 2>&1; then
 	brotli -q 11 -f -o "$wasm.br" "$wasm"
 fi
 if command -v gzip >/dev/null 2>&1; then
-	gzip -9 -c "$wasm" >"$wasm.gz"
+		# -n keeps the timestamp and filename out of the gzip header so the
+		# published artifact is reproducible.
+		gzip -9 -n -c "$wasm" >"$wasm.gz"
 fi
 
 size=$(wc -c <"$wasm" | tr -d ' ')
