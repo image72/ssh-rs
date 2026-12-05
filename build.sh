@@ -68,7 +68,6 @@ echo "building ssh wasm (cargo + zig)"
 )
 
 mkdir -p "$here/dist"
-rm -f "$here/dist"/tailscale_ssh*
 "$wasm_bindgen" --out-name ssh --target web --out-dir "$here/dist" \
 	"$here/rust/target/wasm32-unknown-unknown/release/tailscale_ssh.wasm"
 
