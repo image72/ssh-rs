@@ -1,9 +1,10 @@
 [package]
-name = "tailscale-ssh"
-version = "0.3.1"
+name = "ssh-rs"
+version = "0.3.2"
 edition = "2021"
 
 [lib]
+name = "ssh"
 crate-type = ["cdylib"]
 
 [dependencies]
