@@ -8,7 +8,7 @@
 // See https://github.com/image72/ssh-rs for the protocol, host-key flow and
 // limitations.
 
-import { initSync, SshClient } from "../dist/tailscale_ssh.js";
+import { initSync, SshClient } from "../dist/ssh.js";
 
 /**
  * The byte-stream contract `ssh-rs` needs. `TailscaleTcpStream` from
@@ -62,11 +62,11 @@ const wasmReady = new Map();
  *
  * `file:` URLs are read directly in Node.js; browser URLs use `fetch`.
  *
- * @param {string | URL} url wasm location; defaults to `tailscale_ssh_bg.wasm`
+ * @param {string | URL} url wasm location; defaults to `ssh_bg.wasm`
  * next to the page.
  * @returns {Promise<void>}
  */
-function loadWasm(url = "tailscale_ssh_bg.wasm") {
+function loadWasm(url = "ssh_bg.wasm") {
 	const key = String(url);
 	let ready = wasmReady.get(key);
 	if (!ready) {

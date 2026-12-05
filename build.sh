@@ -6,7 +6,7 @@
 # pre-compress the wasm for the demo server. Zig supplies the C toolchain
 # (ring), because the wasm32-unknown-unknown target has no libc.
 #
-# Outputs packages/ssh-rs/dist/{tailscale_ssh.js,tailscale_ssh_bg.wasm,*.br,*.gz}.
+# Outputs packages/ssh-rs/dist/{ssh.js,ssh_bg.wasm,*.br,*.gz}.
 
 set -eu
 
@@ -57,7 +57,7 @@ exec "$zig" ar "\$@"
 EOF
 chmod +x "$tmp/zigcc" "$tmp/zigar"
 
-echo "building tailscale_ssh.wasm (cargo + zig)"
+echo "building ssh wasm (cargo + zig)"
 (
 	cd "$here/rust"
 	CC_wasm32_unknown_unknown="$tmp/zigcc" \
@@ -68,10 +68,11 @@ echo "building tailscale_ssh.wasm (cargo + zig)"
 )
 
 mkdir -p "$here/dist"
-"$wasm_bindgen" --target web --out-dir "$here/dist" \
+rm -f "$here/dist"/tailscale_ssh*
+"$wasm_bindgen" --out-name ssh --target web --out-dir "$here/dist" \
 	"$here/rust/target/wasm32-unknown-unknown/release/tailscale_ssh.wasm"
 
-wasm="$here/dist/tailscale_ssh_bg.wasm"
+wasm="$here/dist/ssh_bg.wasm"
 rm -f "$wasm.br" "$wasm.gz"
 if command -v brotli >/dev/null 2>&1; then
 	brotli -q 11 -f -o "$wasm.br" "$wasm"
@@ -83,7 +84,7 @@ if command -v gzip >/dev/null 2>&1; then
 fi
 
 size=$(wc -c <"$wasm" | tr -d ' ')
-printf 'tailscale_ssh_bg.wasm: %s bytes' "$size"
+printf 'ssh_bg.wasm: %s bytes' "$size"
 [ -f "$wasm.br" ] && printf ', brotli %s bytes' "$(wc -c <"$wasm.br" | tr -d ' ')"
 [ -f "$wasm.gz" ] && printf ', gzip %s bytes' "$(wc -c <"$wasm.gz" | tr -d ' ')"
 printf '\n'

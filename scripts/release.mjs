@@ -14,11 +14,11 @@ const tag = `v${pkg.version}`;
 const tarball = `${pkg.name}-${pkg.version}.tgz`;
 const assets = [
 	tarball,
-	"tailscale_ssh.js",
-	"tailscale_ssh.d.ts",
-	"tailscale_ssh_bg.wasm",
-	"tailscale_ssh_bg.wasm.br",
-	"tailscale_ssh_bg.wasm.gz",
+	"ssh.js",
+	"ssh.d.ts",
+	"ssh_bg.wasm",
+	"ssh_bg.wasm.br",
+	"ssh_bg.wasm.gz",
 	"SHA256SUMS",
 ];
 
@@ -74,7 +74,7 @@ try {
 		`ssh-rs ${tag}: browser SSH over WebAssembly.`,
 		"",
 		`Install the compiled npm tarball with \`npm install ./${tarball}\`.`,
-		"Use `tailscale_ssh_bg.wasm` directly, or the pre-compressed `.br`/`.gz` copies.",
+		"Use `ssh_bg.wasm` directly, or the pre-compressed `.br`/`.gz` copies.",
 		"",
 		"Artifacts are listed in `SHA256SUMS`.",
 	].join("\n");

@@ -1,4 +1,4 @@
-/* @ts-self-types="./tailscale_ssh.d.ts" */
+/* @ts-self-types="./ssh.d.ts" */
 
 /**
  * One browser SSH client. Create a transport with
@@ -281,7 +281,7 @@ function __wbg_get_imports() {
     };
     return {
         __proto__: null,
-        "./tailscale_ssh_bg.js": import0,
+        "./ssh_bg.js": import0,
     };
 }
 
@@ -612,7 +612,7 @@ async function __wbg_init(module_or_path) {
     }
 
     if (module_or_path === undefined) {
-        module_or_path = new URL('tailscale_ssh_bg.wasm', import.meta.url);
+        module_or_path = new URL('ssh_bg.wasm', import.meta.url);
     }
     const imports = __wbg_get_imports();
 

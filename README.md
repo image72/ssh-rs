@@ -65,9 +65,9 @@ It writes `dist/`:
 
 | File | Purpose |
 | --- | --- |
-| `tailscale_ssh.js` | `wasm-bindgen` glue (`initSync`, `SshClient`) |
-| `tailscale_ssh_bg.wasm` | the SSH engine |
-| `tailscale_ssh_bg.wasm.br` / `.gz` | pre-compressed payloads |
+| `ssh.js` | `wasm-bindgen` glue (`initSync`, `SshClient`) |
+| `ssh_bg.wasm` | the SSH engine |
+| `ssh_bg.wasm.br` / `.gz` | pre-compressed payloads |
 
 In the unkernel workspace, `npm run demo:build` copies these into `demo/dist/`
 and bundles the page. The wasm is fetched with `cache: "no-store"`; always
@@ -164,7 +164,7 @@ Options:
 | Option | Type | Notes |
 | --- | --- | --- |
 | `tcp` | `TailscaleTcpStream` | must already be open |
-| `wasmUrl` | `string \| URL` | wasm location; defaults to `tailscale_ssh_bg.wasm` next to the page |
+| `wasmUrl` | `string \| URL` | wasm location; defaults to `ssh_bg.wasm` next to the page |
 | `username` | `string` | remote user |
 | `password` | `string` | password or keyboard-interactive password |
 | `privateKey` | `string` | OpenSSH/PEM private key; optional |
@@ -191,7 +191,7 @@ The returned session has:
 The wasm-bindgen API is two-phase:
 
 ```js
-import { initSync, SshClient } from "./dist/tailscale_ssh.js";
+import { initSync, SshClient } from "./dist/ssh.js";
 
 initSync({ module: new WebAssembly.Module(wasmBytes) });
 const client = new SshClient();

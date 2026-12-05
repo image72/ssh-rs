@@ -20,10 +20,10 @@ if (!pkg.files?.includes("dist")) fail("package.json files must include dist");
 
 const dist = join(root, "dist");
 const required = [
-	"tailscale_ssh.js",
-	"tailscale_ssh.d.ts",
-	"tailscale_ssh_bg.wasm",
-	"tailscale_ssh_bg.wasm.d.ts",
+	"ssh.js",
+	"ssh.d.ts",
+	"ssh_bg.wasm",
+	"ssh_bg.wasm.d.ts",
 ];
 for (const name of required) {
 	const file = join(dist, name);
@@ -31,20 +31,20 @@ for (const name of required) {
 	if (!info?.isFile() || info.size === 0) fail(`${name} is missing or empty`);
 }
 
-const wasm = await readFile(join(dist, "tailscale_ssh_bg.wasm"));
+const wasm = await readFile(join(dist, "ssh_bg.wasm"));
 if (wasm.subarray(0, 4).toString("hex") !== "0061736d") fail("wasm magic is invalid");
 
 const compressed = [
-	["tailscale_ssh_bg.wasm.br", (bytes) => brotliDecompressSync(bytes)],
-	["tailscale_ssh_bg.wasm.gz", (bytes) => gunzipSync(bytes)],
+	["ssh_bg.wasm.br", (bytes) => brotliDecompressSync(bytes)],
+	["ssh_bg.wasm.gz", (bytes) => gunzipSync(bytes)],
 ];
 for (const [name, decompress] of compressed) {
 	const bytes = await readFile(join(dist, name));
 	if (!decompress(bytes).equals(wasm)) fail(`${name} does not match the wasm`);
 }
 
-const glue = await readFile(join(dist, "tailscale_ssh.js"), "utf8");
-if (!glue.includes("export")) fail("tailscale_ssh.js has no exports");
+const glue = await readFile(join(dist, "ssh.js"), "utf8");
+if (!glue.includes("export")) fail("ssh.js has no exports");
 
 console.log(
 	`check-dist: ${pkg.name}@${pkg.version}, wasm ${wasm.length} bytes, compressed artifacts match`,

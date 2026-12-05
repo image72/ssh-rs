@@ -17,7 +17,7 @@ const privateKeyPath = process.env.SSH_PRIVATE_KEY_PATH;
 const markerSuffix = `${process.pid}__`;
 const marker = `__SSH_RS_LOGIN_OK_${markerSuffix}`;
 const command = `${process.env.SSH_COMMAND ?? "uname -srm"}; printf '%s%s\\n' '__SSH_RS_LOGIN_OK_' '${markerSuffix}'; exit`;
-const wasmUrl = new URL("../dist/tailscale_ssh_bg.wasm", import.meta.url);
+const wasmUrl = new URL("../dist/ssh_bg.wasm", import.meta.url);
 
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
 	throw new Error(`invalid SSH_PORT: ${process.env.SSH_PORT}`);
