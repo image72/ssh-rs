@@ -1,0 +1,42 @@
+{
+  "name": "ssh-rs",
+  "version": "0.1.0",
+  "description": "SSH for the browser over a caller-supplied byte stream, backed by russh compiled to WebAssembly.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/image72/ssh-rs.git"
+  },
+  "homepage": "https://github.com/image72/ssh-rs#readme",
+  "bugs": {
+    "url": "https://github.com/image72/ssh-rs/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src",
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "ssh",
+    "russh",
+    "webassembly",
+    "wasm",
+    "browser",
+    "tailscale"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "sh build.sh"
+  }
+}

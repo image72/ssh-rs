@@ -1,0 +1,87 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 ssh-rs contributors
+#
+# Build the Rust SSH engine for the browser: cargo -> wasm-bindgen, then
+# pre-compress the wasm for the demo server. Zig supplies the C toolchain
+# (ring), because the wasm32-unknown-unknown target has no libc.
+#
+# Outputs packages/ssh-rs/dist/{tailscale_ssh.js,tailscale_ssh_bg.wasm,*.br,*.gz}.
+
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$here"
+
+die() {
+	echo "error: $*" >&2
+	exit 1
+}
+
+command -v cargo >/dev/null 2>&1 || die "cargo not found (install Rust)"
+
+wasm_bindgen=${WASM_BINDGEN:-}
+if [ -z "$wasm_bindgen" ]; then
+	if command -v wasm-bindgen >/dev/null 2>&1; then
+		wasm_bindgen=$(command -v wasm-bindgen)
+	elif [ -x "$HOME/.cargo/bin/wasm-bindgen" ]; then
+		wasm_bindgen="$HOME/.cargo/bin/wasm-bindgen"
+	else
+		die "wasm-bindgen not found (cargo install wasm-bindgen-cli --version 0.2.126)"
+	fi
+fi
+
+zig=${ZIG:-}
+if [ -z "$zig" ]; then
+	zig=$(command -v zig || true)
+fi
+[ -n "$zig" ] || die "zig not found (set ZIG=/path/to/zig)"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+# cargo-cc passes --target=wasm32-unknown-unknown, which Zig does not know.
+# The wrappers drop it and select Zig's freestanding wasm target instead.
+cat >"$tmp/zigcc" <<EOF
+#!/bin/bash
+args=()
+for a in "\$@"; do
+	[ "\$a" = "--target=wasm32-unknown-unknown" ] && continue
+	args+=("\$a")
+done
+exec "$zig" cc -target wasm32-freestanding "\${args[@]}"
+EOF
+cat >"$tmp/zigar" <<EOF
+#!/bin/sh
+exec "$zig" ar "\$@"
+EOF
+chmod +x "$tmp/zigcc" "$tmp/zigar"
+
+echo "building tailscale_ssh.wasm (cargo + zig)"
+(
+	cd "$here/rust"
+	CC_wasm32_unknown_unknown="$tmp/zigcc" \
+		AR_wasm32_unknown_unknown="$tmp/zigar" \
+		ZIG_GLOBAL_CACHE_DIR="$tmp/zig-global" \
+		ZIG_LOCAL_CACHE_DIR="$tmp/zig-local" \
+		cargo build --target wasm32-unknown-unknown --release
+)
+
+mkdir -p "$here/dist"
+"$wasm_bindgen" --target web --out-dir "$here/dist" \
+	"$here/rust/target/wasm32-unknown-unknown/release/tailscale_ssh.wasm"
+
+wasm="$here/dist/tailscale_ssh_bg.wasm"
+rm -f "$wasm.br" "$wasm.gz"
+if command -v brotli >/dev/null 2>&1; then
+	brotli -q 11 -f -o "$wasm.br" "$wasm"
+fi
+if command -v gzip >/dev/null 2>&1; then
+	gzip -9 -c "$wasm" >"$wasm.gz"
+fi
+
+size=$(wc -c <"$wasm" | tr -d ' ')
+printf 'tailscale_ssh_bg.wasm: %s bytes' "$size"
+[ -f "$wasm.br" ] && printf ', brotli %s bytes' "$(wc -c <"$wasm.br" | tr -d ' ')"
+[ -f "$wasm.gz" ] && printf ', gzip %s bytes' "$(wc -c <"$wasm.gz" | tr -d ' ')"
+printf '\n'

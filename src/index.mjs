@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 ssh-rs contributors
+//
+// Bridge between TailscaleTcpStream and the Rust SSH client (russh). Two-phase
+// API: createTransport() before connect() so inbound data can be pushed into
+// the ordered buffer while the handshake is running.
+//
+// See https://github.com/image72/ssh-rs for the protocol, host-key flow and
+// limitations.
+
+import { initSync, SshClient } from "../dist/tailscale_ssh.js";
+
+/**
+ * The byte-stream contract `ssh-rs` needs. `TailscaleTcpStream` from
+ * `@unkernel/tailscale/tcp` implements it, but any TCP-like stream can.
+ *
+ * @typedef {object} SshByteStream
+ * @property {((data: Uint8Array) => void) | null} onTcpData inbound bytes.
+ * @property {(data: Uint8Array) => unknown} write send bytes to the peer.
+ * @property {() => unknown} close close the underlying transport.
+ */
+
+/**
+ * Options for {@link connectSshRust}.
+ *
+ * @typedef {object} SshConnectOptions
+ * @property {SshByteStream} tcp open TCP stream carrying SSH bytes.
+ * @property {string} username remote account name.
+ * @property {string} [password] password or keyboard-interactive password.
+ * @property {string} [privateKey] OpenSSH/PEM private key.
+ * @property {string} [privateKeyPassphrase] passphrase for `privateKey`.
+ * @property {number} [cols] initial PTY columns (default 80).
+ * @property {number} [rows] initial PTY rows (default 24).
+ * @property {(fingerprint: string) => boolean} onHostKey synchronous host-key
+ * decision; return `false` to reject the server key.
+ * @property {(bytes: Uint8Array) => void} onData PTY output.
+ * @property {(message: string) => void} [onError] channel/transport errors.
+ * @property {() => void} [onConnected] authentication and shell are ready.
+ * @property {() => void} [onDone] the SSH channel closed.
+ */
+
+/**
+ * A connected SSH shell.
+ *
+ * @typedef {object} SshSession
+ * @property {SshByteStream} stream the TCP stream, for connection-table cleanup.
+ * @property {(data: string | Uint8Array) => boolean} write queue stdin; `false`
+ * means the 64-entry queue is full and the input was dropped.
+ * @property {(rows: number, cols: number) => void} resize send a PTY
+ * `window-change`; note the `rows, cols` order.
+ * @property {() => void} close close the SSH channel and the TCP stream.
+ */
+
+/** @type {Map<string, Promise<void>>} */
+const wasmReady = new Map();
+
+/**
+ * Instantiate the wasm engine once per page.
+ *
+ * The wasm is fetched with `cache: "no-store"`: a stale wasm and a fresh
+ * `.br` copy are a common source of confusing `wasm-bindgen` errors.
+ *
+ * @param {string | URL} url wasm location; defaults to `tailscale_ssh_bg.wasm`
+ * next to the page.
+ * @returns {Promise<void>}
+ */
+function loadWasm(url = "tailscale_ssh_bg.wasm") {
+	const key = String(url);
+	let ready = wasmReady.get(key);
+	if (!ready) {
+		ready = (async () => {
+			const bytes = await (await fetch(url, { cache: "no-store" })).arrayBuffer();
+			initSync({ module: new WebAssembly.Module(bytes) });
+		})();
+		wasmReady.set(key, ready);
+	}
+	return ready;
+}
+
+/**
+ * Connect a Rust/russh shell over an already-open Tailscale TCP stream.
+ *
+ * This installs a temporary `tcp.onTcpData` handler so inbound bytes reach
+ * the wasm transport while the handshake is still running; the handler stays
+ * installed for the lifetime of the session.
+ *
+ * A rejected host key is normalized from russh's `Unknown server key` to
+ * `Error("host key rejected")` so the caller can show a trust dialog, open a
+ * new TCP stream and retry. A rejected connection cannot be reused.
+ *
+ * @param {SshConnectOptions} options
+ * @returns {Promise<SshSession>}
+ * @throws {Error} `host key rejected`, authentication or transport failure.
+ */
+export async function connectSshRust({ tcp, wasmUrl, username, password, privateKey, cols, rows, onHostKey, onData, onError, onConnected, onDone }) {
+	await loadWasm(wasmUrl);
+	const client = new SshClient();
+	const transport = client.create_transport({
+		write: (data) => tcp.write(data),
+		close: () => tcp.close(),
+	});
+
+	// Feed the Rust transport while the handshake is still running.
+	const savedOnTcpData = tcp.onTcpData;
+	tcp.onTcpData = (bytes) => {
+		const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+		transport.push(view);
+	};
+
+	let session;
+	try {
+		session = await client.connect({
+			username,
+			password,
+			privateKey: privateKey ?? "",
+			cols,
+			rows,
+			onHostKey: (fingerprint) => onHostKey(fingerprint),
+			onData: (bytes) => onData(new Uint8Array(bytes)),
+			onError: (message) => onError?.(message),
+			onDone: () => onDone?.(),
+		});
+	} catch (error) {
+		tcp.onTcpData = savedOnTcpData;
+		// russh surfaces a rejected host key as Error("Unknown server key");
+		// normalize so the demo's confirm-and-retry flow can match it.
+		if (/Unknown server key/.test(error?.message ?? String(error))) {
+			throw new Error("host key rejected");
+		}
+		throw error;
+	}
+
+	onConnected?.();
+
+	return {
+		stream: tcp,
+		write(data) {
+			const text = typeof data === "string" ? data : new TextDecoder().decode(data);
+			return session.read(text);
+		},
+		resize(r, c) {
+			session.resize(r, c);
+		},
+		close() {
+			transport.closeTransport?.();
+			session.close();
+			tcp.close();
+		},
+	};
+}
