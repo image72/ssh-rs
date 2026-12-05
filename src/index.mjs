@@ -21,30 +21,42 @@ const textEncoder = new TextEncoder();
  * @property {((data: Uint8Array) => void) | null} onTcpData inbound bytes.
  * @property {(() => void) | null} [onEnd] the peer closed its write side (EOF).
  * @property {((event?: { error?: Error }) => void) | null} [onClose] the transport closed.
- * @property {(data: Uint8Array) => unknown} write send bytes to the peer.
- * @property {() => unknown} close close the underlying transport.
+ * @property {(data: Uint8Array) => boolean | Promise<void>} write accept or
+ * enqueue bytes synchronously; the high-level bridge awaits a returned Promise
+ * during drain, but the low-level russh adapter must return `boolean`.
+ * @property {() => void | Promise<void>} [close] optional close handler;
+ * defaults to absent; the high-level bridge always supplies one.
  */
 
 /**
  * Options for {@link connectSshRust}.
  *
  * @typedef {object} SshConnectOptions
- * @property {SshByteStream} tcp open TCP stream carrying SSH bytes.
- * @property {string | URL} [wasmUrl] explicit wasm location; auto-resolved by default.
- * @property {string} username remote account name.
- * @property {string} [password] password or keyboard-interactive password.
- * @property {string} [privateKey] OpenSSH/PEM private key.
- * @property {string} [privateKeyPassphrase] passphrase for `privateKey`.
- * @property {number} [cols] initial PTY columns (default 80).
- * @property {number} [rows] initial PTY rows (default 24).
- * @property {number} [connectTimeoutMs] handshake/authentication timeout (default 20000).
- * @property {number} [closeTimeoutMs] bounded wait for channel teardown (default 3000).
+ * @property {SshByteStream} tcp **required**, already-open byte stream.
+ * @property {string | URL} [wasmUrl] optional; defaults to `./ssh_bg.wasm`
+ * beside this module, then `../dist/ssh_bg.wasm`.
+ * @property {string} username **required** remote account name.
+ * @property {string} [password] optional; defaults to `""`; try password auth
+ * when present. One of `password` or `privateKey` is required.
+ * @property {string} [privateKey] optional; defaults to `""`; OpenSSH/PEM key.
+ * @property {string} [privateKeyPassphrase] optional; defaults to `""`.
+ * @property {number} [cols] optional; defaults to `80` when omitted or
+ * non-positive.
+ * @property {number} [rows] optional; defaults to `24` when omitted or
+ * non-positive.
+ * @property {number} [connectTimeoutMs] optional; defaults to `20000` ms;
+ * covers TCP/SSH handshake, authentication and PTY/shell setup.
+ * @property {number} [closeTimeoutMs] optional; defaults to `3000` ms;
+ * bounds `close()` before teardown is reported as an error.
  * @property {(fingerprint: string, algorithm: string) => boolean} onHostKey
- * synchronous host-key decision; return `false` to reject the server key.
- * @property {(bytes: Uint8Array) => void} onData PTY output.
- * @property {(message: string) => void} [onError] channel/transport errors.
- * @property {() => void} [onConnected] authentication and shell are ready.
- * @property {() => void} [onDone] the SSH channel closed; called at most once.
+ * **required** synchronous host-key decision; return `false` to reject.
+ * @property {(bytes: Uint8Array) => void} onData **required** PTY output.
+ * @property {(message: string) => void} [onError] optional; defaults to no-op;
+ * called at most once for the first channel/transport error.
+ * @property {() => void} [onConnected] optional; defaults to no-op; called
+ * after authentication and shell are ready.
+ * @property {() => void} [onDone] optional; defaults to no-op; called at most
+ * once when the channel closes.
  */
 
 /**
@@ -56,7 +68,8 @@ const textEncoder = new TextEncoder();
  * means the input was rejected or the session is closing.
  * @property {(rows: number, cols: number) => void} resize send a PTY
  * `window-change`; note the `rows, cols` order.
- * @property {() => void} close close the SSH channel; idempotent.
+ * @property {() => Promise<void>} close send SSH EOF/Close and resolve after
+ * the channel completes; idempotent.
  */
 
 /** @type {Promise<void> | null} */
@@ -133,7 +146,8 @@ function loadWasm(url) {
  *
  * Prefer this over importing `dist/ssh.js` and calling `initSync` yourself.
  *
- * @param {{ wasmUrl?: string | URL }} [options]
+ * @param {{ wasmUrl?: string | URL }} [options] optional; `{}` defaults to
+ * `wasmUrl: undefined`, resolved as described in {@link loadWasm}.
  * @returns {Promise<SshClient>}
  */
 export async function createSshClient({ wasmUrl } = {}) {
@@ -152,7 +166,8 @@ export async function createSshClient({ wasmUrl } = {}) {
  * `Error("host key rejected")` so the caller can show a trust dialog, open a
  * new stream and retry. A rejected connection cannot be reused.
  *
- * @param {SshConnectOptions} options
+ * @param {SshConnectOptions} options required object; defaults are documented
+ * per property in {@link SshConnectOptions}.
  * @returns {Promise<SshSession>}
  * @throws {Error} `host key rejected`, authentication or transport failure.
  */
@@ -178,6 +193,7 @@ export async function connectSshRust({
 
 	let transport = null;
 	let finished = false;
+	let sessionDone = false;
 	let connected = false;
 	let closing = false;
 	let writeFailed = null;
@@ -187,6 +203,10 @@ export async function connectSshRust({
 	let onDoneCalled = false;
 	let errorReported = false;
 	let connectReject = null;
+	/** @type {(() => void) | null} */
+	let resolveSessionDone = null;
+	/** @type {Promise<void> | null} */
+	let closePromise = null;
 
 	/** @type {Uint8Array[]} */
 	const queue = [];
@@ -221,6 +241,8 @@ export async function connectSshRust({
 	const notifyDone = () => {
 		if (onDoneCalled) return;
 		onDoneCalled = true;
+		sessionDone = true;
+		resolveSessionDone?.();
 		try {
 			onDone?.();
 		} catch {
@@ -238,7 +260,6 @@ export async function connectSshRust({
 		if (finished) return;
 		finished = true;
 		closing = true;
-		clearTimeout(closeTimer);
 		queue.length = 0;
 		queuedBytes = 0;
 		restoreHandlers();
@@ -254,6 +275,22 @@ export async function connectSshRust({
 			// The wasm client is already finalized.
 		}
 		if (notify) notifyDone();
+	};
+
+	/**
+	 * Let an already queued SSH Close reach the peer before marking the
+	 * transport finished and closing the byte stream.
+	 */
+	const cleanupAfterDrain = () => {
+		if (finished) return;
+		if (queue.length === 0) {
+			clearTimeout(closeTimer);
+			cleanup();
+			return;
+		}
+		closeTimer ??= setTimeout(() => {
+			cleanup();
+		}, closeTimeoutMs);
 	};
 
 	const terminate = (error, notify = connected) => {
@@ -365,7 +402,10 @@ export async function connectSshRust({
 			onHostKey: (fingerprint, algorithm) => onHostKey(fingerprint, algorithm),
 			onData: (bytes) => onData(new Uint8Array(bytes)),
 			onError: (message) => reportError(new Error(message)),
-			onDone: () => cleanup(true),
+			onDone: () => {
+				notifyDone();
+				cleanupAfterDrain();
+			},
 		});
 		// Keep a timed-out connect from surfacing as an unhandled rejection.
 		connectPromise.catch(() => {});
@@ -438,17 +478,35 @@ export async function connectSshRust({
 			}
 		},
 		close() {
-			if (finished || closing) return;
-			closing = true;
-			try {
-				session.close();
-			} catch (error) {
-				terminate(error, true);
-				return;
+			if (closePromise) return closePromise;
+			if (finished || sessionDone) {
+				closePromise = Promise.resolve();
+				return closePromise;
 			}
-			closeTimer = setTimeout(() => {
-				terminate(new Error(`ssh close timed out after ${closeTimeoutMs} ms`), true);
-			}, closeTimeoutMs);
+			closing = true;
+			const done = new Promise((resolve) => {
+				resolveSessionDone = resolve;
+			});
+			closePromise = (async () => {
+				try {
+					session.close();
+					await Promise.race([
+						done,
+						new Promise((_, reject) => {
+							closeTimer = setTimeout(
+								() => reject(new Error(`ssh close timed out after ${closeTimeoutMs} ms`)),
+								closeTimeoutMs,
+							);
+						}),
+					]);
+				} catch (error) {
+					terminate(error, true);
+					throw error;
+				}
+				cleanupAfterDrain();
+			})();
+			closePromise.catch(() => {});
+			return closePromise;
 		},
 	};
 }

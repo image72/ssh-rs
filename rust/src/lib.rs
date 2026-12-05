@@ -476,19 +476,20 @@ impl SshClient {
 
     /// Connect, authenticate, open a PTY + shell.
     ///
-    /// Option keys:
+    /// Option keys and defaults:
     ///
-    /// | Key | Type | Meaning |
+    /// | Key | Required / default | Meaning |
     /// | --- | --- | --- |
-    /// | `username` | string | remote account |
-    /// | `password` | string | password or keyboard-interactive password |
-    /// | `privateKey` | string | OpenSSH/PEM private key |
-    /// | `privateKeyPassphrase` | string | optional key passphrase |
-    /// | `cols`, `rows` | number | initial PTY size (default 80×24) |
-    /// | `onHostKey` | `(fp, algorithm) => boolean` | synchronous host-key decision |
-    /// | `onData` | `(bytes) => void` | PTY output |
-    /// | `onError` | `(message) => void` | channel/transport errors |
-    /// | `onDone` | `() => void` | channel closed |
+    /// | `username` | required | remote account |
+    /// | `password` | optional, `""` | password or keyboard-interactive password |
+    /// | `privateKey` | optional, `""` | OpenSSH/PEM private key |
+    /// | `privateKeyPassphrase` | optional, `""` | passphrase for `privateKey` |
+    /// | `cols` | optional, `80` | PTY columns; non-positive uses 80 |
+    /// | `rows` | optional, `24` | PTY rows; non-positive uses 24 |
+    /// | `onHostKey` | optional callback; low-level default rejects | synchronous `(fp, algorithm) => bool` |
+    /// | `onData` | optional callback | PTY output; absent discards output |
+    /// | `onError` | optional, absent | channel/transport errors |
+    /// | `onDone` | optional, absent | channel closed, at most once |
     ///
     /// `onHostKey` must return synchronously: returning `false` rejects the
     /// server key and makes this call fail with russh's `Unknown server key`

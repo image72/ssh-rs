@@ -11,7 +11,8 @@ const host = process.env.SSH_HOST ?? "127.0.0.1";
 const port = Number(process.env.SSH_PORT ?? 22);
 const username = process.env.SSH_USER ?? process.env.USER;
 const timeoutMs = Number(process.env.SSH_TIMEOUT_MS ?? 15_000);
-const connectTimeoutMs = Number(process.env.SSH_CONNECT_TIMEOUT_MS ?? Math.min(timeoutMs, 15_000));
+const tcpTimeoutMs = Number(process.env.SSH_TCP_TIMEOUT_MS ?? Math.min(timeoutMs, 5_000));
+const connectTimeoutMs = Number(process.env.SSH_CONNECT_TIMEOUT_MS ?? timeoutMs);
 const expectedHostKey = process.env.SSH_HOST_KEY?.trim();
 const password = process.env.SSH_PASSWORD;
 const privateKeyPath = process.env.SSH_PRIVATE_KEY_PATH;
@@ -30,10 +31,10 @@ if (!password && !privateKeyPath) {
 function openSocket() {
 	return new Promise((resolve, reject) => {
 		const socket = connect({ host, port });
-		const timer = setTimeout(() => {
+	const timer = setTimeout(() => {
 			socket.destroy();
 			reject(new Error(`TCP connection to ${host}:${port} timed out`));
-		}, timeoutMs);
+		}, tcpTimeoutMs);
 		socket.once("connect", () => {
 			clearTimeout(timer);
 			socket.setNoDelay(true);
@@ -47,6 +48,9 @@ function openSocket() {
 }
 
 class NodeByteStream {
+	#queue = [];
+	#writing = false;
+
 	constructor(socket) {
 		this.socket = socket;
 		this.onTcpData = null;
@@ -60,7 +64,38 @@ class NodeByteStream {
 	}
 
 	write(data) {
-		return this.socket.write(data);
+		this.#queue.push(data);
+		this.#pump();
+	}
+
+	#pump() {
+		if (this.#writing || !this.#queue.length) return;
+		const chunk = this.#queue[0];
+		this.#writing = true;
+		let accepted = true;
+		try {
+			accepted = this.socket.write(chunk);
+		} catch (error) {
+			this.#fail(error);
+			return;
+		}
+		if (accepted) {
+			this.#finishChunk(chunk);
+		} else {
+			this.socket.once("drain", () => this.#finishChunk(chunk));
+		}
+	}
+
+	#finishChunk(chunk) {
+		this.#writing = false;
+		if (this.#queue[0] === chunk) this.#queue.shift();
+		this.#pump();
+	}
+
+	#fail(error) {
+		this.#queue.length = 0;
+		this.#writing = false;
+		this.socket.destroy(error);
 	}
 
 	close() {
@@ -127,12 +162,8 @@ try {
 
 	session.write(`${command}\n`);
 	await login;
-	session.close();
-	session.close();
-	await Promise.race([
-		closed,
-		new Promise((_, reject) => setTimeout(() => reject(new Error("SSH close did not finish within 5 s")), 5_000)),
-	]);
+	await session.close();
+	await session.close();
 	if (doneCount !== 1) throw new Error(`onDone called ${doneCount} times`);
 	if (stream.onTcpData !== null || stream.onEnd !== null || stream.onClose !== null) {
 		throw new Error("SSH bridge did not restore the stream callbacks");

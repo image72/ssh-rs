@@ -51,11 +51,11 @@ itself has no DOM dependency and works in both runtimes through the same
 
 ```ts
 interface SshByteStream {
-  onTcpData: ((data: Uint8Array) => void) | null;
-  onEnd?: (() => void) | null;          // peer sent FIN/EOF
-  onClose?: ((event?: { error?: Error }) => void) | null;
-  write(data: Uint8Array): unknown;
-  close(): unknown;
+  onTcpData: ((data: Uint8Array) => void) | null; // required; may be null
+  onEnd?: (() => void) | null;                    // optional; defaults to absent
+  onClose?: ((event?: { error?: Error }) => void) | null; // optional; defaults to absent
+  write(data: Uint8Array): boolean | Promise<void>; // required
+  close?(): void | Promise<void>;                 // optional; defaults to absent
 }
 ```
 
@@ -84,8 +84,10 @@ initialize the wasm engine automatically, once per page or process:
 ```js
 import { createSshClient, connectSshRust } from "ssh-rs";
 
-const client = await createSshClient();          // wasm is loaded here
+const client = await createSshClient(); // options default to `{}`; wasmUrl defaults to `undefined`
 const session = await connectSshRust({ tcp, username, password });
+// Required: tcp, username, onHostKey, onData.
+// All other options are optional; defaults are listed below.
 ```
 
 When `wasmUrl` is omitted, the path is resolved relative to `import.meta.url`:
@@ -176,7 +178,8 @@ SSH_USER=image72 SSH_PASSWORD='...' npm run test:login
 
 Optional variables: `SSH_HOST` (default `127.0.0.1`), `SSH_PORT` (default
 `22`), `SSH_HOST_KEY` (expected SHA-256 fingerprint), `SSH_COMMAND`
-(default `uname -srm`) and `SSH_TIMEOUT_MS` (default `15000`). The script
+(default `uname -srm`), `SSH_TCP_TIMEOUT_MS` (default `5000`) and
+`SSH_TIMEOUT_MS` (default `15000`). The script
 prints the server host-key fingerprint and exits non-zero unless the remote
 shell prints a success marker. It also verifies that `close()` is idempotent,
 `onDone` runs once, and the bridge restores the stream's original callbacks.
@@ -218,24 +221,30 @@ const stream = new TailscaleTcpStream(client, "100.81.0.11", 22);
 await stream.open();
 
 const session = await connectSshRust({
-  tcp: stream,
-  username: "image72",
-  password: "…",              // or privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----…"
-  cols: 80,
-  rows: 24,
+  tcp: stream,                // required
+  username: "image72",        // required
+  password: "…",              // optional; defaults to ""
+  // privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----…", // optional; defaults to ""
+  // privateKeyPassphrase: "…", // optional; defaults to ""
+  // wasmUrl: undefined,       // optional; defaults to the resolution order below
+  // cols: 80,                 // optional; defaults to 80
+  // rows: 24,                 // optional; defaults to 24
+  // connectTimeoutMs: 20000,  // optional; defaults to 20000 ms
+  // closeTimeoutMs: 3000,     // optional; defaults to 3000 ms
   onHostKey(fingerprint, algorithm) {
-    // Synchronous: return true only for a key the user trusts.
+    // Required and synchronous: return true only for a key the user trusts.
     return localStorage.getItem("host-key") === fingerprint;
   },
   onData(bytes) {
-    term.write(bytes);        // Uint8Array from the PTY
+    term.write(bytes);        // required; Uint8Array from the PTY
   },
   onError(message) {
-    console.error("ssh:", message);
+    console.error("ssh:", message); // optional; defaults to no-op
   },
   onDone() {
-    console.log("ssh: session ended");
+    console.log("ssh: session ended"); // optional; defaults to no-op
   },
+  // onConnected() {},         // optional; defaults to no-op
 });
 
 term.onData = (text) => session.write(text);
@@ -247,22 +256,26 @@ session.close();
 
 Options:
 
-| Option | Type | Notes |
+| Option | Required / default | Notes |
 | --- | --- | --- |
-| `tcp` | `TailscaleTcpStream` | must already be open |
-| `wasmUrl` | `string \| URL` | optional explicit wasm location; auto-resolved by default |
-| `username` | `string` | remote user |
-| `password` | `string` | password or keyboard-interactive password |
-| `privateKey` | `string` | OpenSSH/PEM private key; optional |
-| `privateKeyPassphrase` | `string` | optional key passphrase |
-| `cols`, `rows` | `number` | initial PTY size (defaults 80×24) |
-| `connectTimeoutMs` | `number` | handshake/authentication timeout (default 20000) |
-| `closeTimeoutMs` | `number` | bounded wait for channel teardown (default 3000) |
-| `onHostKey` | `(fp: string, algorithm: string) => boolean` | **synchronous**; returning false rejects the key |
-| `onData` | `(bytes: Uint8Array) => void` | PTY output |
-| `onError` | `(message: string) => void` | channel/transport errors |
-| `onConnected` | `() => void` | called after authentication + shell are ready |
-| `onDone` | `() => void` | called when the channel closes |
+| `tcp` | **required** | already-open byte stream; no default |
+| `wasmUrl` | optional; `undefined` | auto-resolves `./ssh_bg.wasm`, then `../dist/ssh_bg.wasm` |
+| `username` | **required** | remote account; no default |
+| `password` | optional; `""` | password or keyboard-interactive password |
+| `privateKey` | optional; `""` | OpenSSH/PEM private key |
+| `privateKeyPassphrase` | optional; `""` | passphrase for `privateKey` |
+| `cols` | optional; `80` | non-positive or omitted values use `80` |
+| `rows` | optional; `24` | non-positive or omitted values use `24` |
+| `connectTimeoutMs` | optional; `20000` ms | TCP/SSH handshake, authentication and PTY/shell setup |
+| `closeTimeoutMs` | optional; `3000` ms | bounded wait for channel teardown |
+| `onHostKey` | **required** | `(fp, algorithm) => boolean`, synchronous |
+| `onData` | **required** | `(bytes: Uint8Array) => void`, PTY output |
+| `onError` | optional; no-op | first channel/transport error |
+| `onConnected` | optional; no-op | called after authentication + shell setup |
+| `onDone` | optional; no-op | called at most once when the channel closes |
+
+One of `password` or `privateKey` must be non-empty after defaults are
+applied; otherwise `connectSshRust()` rejects before opening a session.
 
 See [Wasm loading](#wasm-loading) for the default resolution order and for
 when `wasmUrl` is needed.
@@ -273,8 +286,9 @@ The returned session has:
   bytes are passed through unchanged. `false` means the input was rejected.
 - `resize(rows, cols): void` — send `window-change`; this is `rows, cols`,
   not `cols, rows`.
-- `close(): void` — idempotently send SSH EOF and Close, then close the TCP
-  stream after `onDone` or `closeTimeoutMs`.
+- `close(): Promise<void>` — idempotently send SSH EOF and Close, wait for the
+  channel to finish and the outbound queue to drain, then close the TCP stream.
+  Rejects after `closeTimeoutMs`.
 - `stream` — the `TailscaleTcpStream`, so callers can remove it from their
   connection table.
 
@@ -303,9 +317,16 @@ tcp.onTcpData = (bytes) => transport.push(bytes); // peer -> Rust
 
 // 2. Connect and open a PTY + shell.
 const session = await client.connect({
-  username, password, privateKey, privateKeyPassphrase,
-  cols, rows,
-  onHostKey, onData, onError, onDone,
+  username,                // required
+  password,                // optional; defaults to ""
+  privateKey,              // optional; defaults to ""
+  privateKeyPassphrase,    // optional; defaults to ""
+  cols,                    // optional; defaults to 80
+  rows,                    // optional; defaults to 24
+  onHostKey,               // required, synchronous
+  onData,                  // required
+  onError,                 // optional
+  onDone,                  // optional
 });
 
 session.read(new TextEncoder().encode("ls\n"));
@@ -321,6 +342,18 @@ transport.closeTransport();
 closed so the SSH session cannot continue with missing bytes. `connect()` throws if
 `create_transport()` has not been called, if both credentials are empty, or
 if the host key callback rejects the server key.
+
+Low-level defaults are the same as the high-level adapter: `password`,
+`privateKey` and `privateKeyPassphrase` default to `""`; `cols` to `80`;
+`rows` to `24`; `onError`, `onData`, `onDone` and the transport `close`
+callback to absent. `username` is required. `onHostKey` is optional here,
+but absent rejects every server key. `onData` is optional too: omitting it
+discards PTY output. The high-level `connectSshRust()` API still requires
+`onHostKey` and `onData` explicitly.
+
+For low-level transports, `write()` must synchronously enqueue and return
+`boolean`; a returned Promise is not awaited by russh. The high-level bridge
+is the only adapter that supports an async `write()`.
 
 Only code that imports the generated `dist/ssh.js` file directly needs to
 call `initSync` itself. `connectSshRust()` and `createSshClient()` handle wasm

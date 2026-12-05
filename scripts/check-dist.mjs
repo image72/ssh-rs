@@ -35,11 +35,15 @@ const wasm = await readFile(join(dist, "ssh_bg.wasm"));
 if (wasm.subarray(0, 4).toString("hex") !== "0061736d") fail("wasm magic is invalid");
 
 const compressed = [
-	["ssh_bg.wasm.br", (bytes) => brotliDecompressSync(bytes)],
-	["ssh_bg.wasm.gz", (bytes) => gunzipSync(bytes)],
+	["ssh_bg.wasm.br", brotliDecompressSync],
+	["ssh_bg.wasm.gz", gunzipSync],
 ];
 for (const [name, decompress] of compressed) {
-	const bytes = await readFile(join(dist, name));
+	const bytes = await readFile(join(dist, name)).catch(() => null);
+	if (!bytes) {
+		console.warn(`check-dist: ${name} is absent; compression tools were not available`);
+		continue;
+	}
 	if (!decompress(bytes).equals(wasm)) fail(`${name} does not match the wasm`);
 }
 
@@ -47,5 +51,5 @@ const glue = await readFile(join(dist, "ssh.js"), "utf8");
 if (!glue.includes("export")) fail("ssh.js has no exports");
 
 console.log(
-	`check-dist: ${pkg.name}@${pkg.version}, wasm ${wasm.length} bytes, compressed artifacts match`,
+	`check-dist: ${pkg.name}@${pkg.version}, wasm ${wasm.length} bytes, available compressed artifacts match`,
 );
