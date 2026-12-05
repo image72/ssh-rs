@@ -87,6 +87,19 @@ function loadWasm(url = "ssh_bg.wasm") {
 }
 
 /**
+ * Initialize the wasm engine once and return the low-level `SshClient`.
+ *
+ * Prefer this over importing `dist/ssh.js` and calling `initSync` yourself.
+ *
+ * @param {{ wasmUrl?: string | URL }} [options]
+ * @returns {Promise<SshClient>}
+ */
+export async function createSshClient({ wasmUrl } = {}) {
+	await loadWasm(wasmUrl);
+	return new SshClient();
+}
+
+/**
  * Connect a Rust/russh shell over an already-open Tailscale TCP stream.
  *
  * This installs a temporary `tcp.onTcpData` handler so inbound bytes reach

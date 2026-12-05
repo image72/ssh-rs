@@ -1,6 +1,22 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 ssh-rs contributors
 
+import type { SshClient as WasmSshClient } from "../dist/ssh.js";
+
+export type { SshClient } from "../dist/ssh.js";
+
+export interface CreateSshClientOptions {
+	/** wasm location; `file:` URLs are supported in Node.js. */
+	wasmUrl?: string | URL;
+}
+
+/**
+ * Load the wasm engine once and return the low-level SSH client.
+ *
+ * The returned client still needs `create_transport()` before `connect()`.
+ */
+export function createSshClient(options?: CreateSshClientOptions): Promise<WasmSshClient>;
+
 /**
  * The byte-stream contract `ssh-rs` needs. `TailscaleTcpStream` from
  * `@unkernel/tailscale/tcp` implements it, but any TCP-like stream can:

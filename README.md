@@ -188,13 +188,14 @@ The returned session has:
 
 ### Low level: `SshClient`
 
-The wasm-bindgen API is two-phase:
+Use `createSshClient()` when you need the transport and connection phases
+separately. It loads and initializes the wasm once, then returns the
+wasm-bindgen client:
 
 ```js
-import { initSync, SshClient } from "./dist/ssh.js";
+import { createSshClient } from "ssh-rs";
 
-initSync({ module: new WebAssembly.Module(wasmBytes) });
-const client = new SshClient();
+const client = await createSshClient({ wasmUrl: "/ssh_bg.wasm" });
 
 // 1. Bind the byte transport. JS must push inbound bytes into this object.
 const transport = client.create_transport({
@@ -220,6 +221,10 @@ transport.closeTransport();
 4 MiB inbound buffer would overflow. `connect()` throws if
 `create_transport()` has not been called, if both credentials are empty, or
 if the host key callback rejects the server key.
+
+Only code that imports the generated `dist/ssh.js` directly needs to call
+`initSync` itself; `connectSshRust()` and `createSshClient()` handle wasm
+initialization for you.
 
 ## Host key verification
 
