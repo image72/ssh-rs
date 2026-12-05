@@ -60,26 +60,45 @@ const wasmReady = new Map();
  * The wasm is fetched with `cache: "no-store"`: a stale wasm and a fresh
  * `.br` copy are a common source of confusing `wasm-bindgen` errors.
  *
- * `file:` URLs are read directly in Node.js; browser URLs use `fetch`.
+ * With no URL, it tries the wasm next to the bundled page first, then the
+ * package's own `dist/` directory. `file:` URLs are read directly in Node.js;
+ * browser URLs use `fetch`.
  *
- * @param {string | URL} url wasm location; defaults to `ssh_bg.wasm`
- * next to the page.
+ * @param {string | URL} [url] explicit wasm location.
  * @returns {Promise<void>}
  */
-function loadWasm(url = "ssh_bg.wasm") {
-	const key = String(url);
+function loadWasm(url) {
+	const key = url ? String(url) : "<default>";
 	let ready = wasmReady.get(key);
 	if (!ready) {
 		ready = (async () => {
-			let bytes;
-			if (url instanceof URL && url.protocol === "file:") {
-				const readFile = globalThis.process?.getBuiltinModule?.("node:fs/promises")?.readFile;
-				if (!readFile) throw new Error("file: wasmUrl requires Node.js 24 or newer");
-				bytes = await readFile(url);
-			} else {
-				bytes = await (await fetch(url, { cache: "no-store" })).arrayBuffer();
+			const candidates = url
+				? [url]
+				: [new URL("./ssh_bg.wasm", import.meta.url), new URL("../dist/ssh_bg.wasm", import.meta.url)];
+			let module;
+			let lastError;
+			for (const candidate of candidates) {
+				try {
+					let bytes;
+					if (candidate instanceof URL && candidate.protocol === "file:") {
+						const readFile = globalThis.process?.getBuiltinModule?.("node:fs/promises")?.readFile;
+						if (!readFile) throw new Error("file: wasmUrl requires Node.js 24 or newer");
+						bytes = await readFile(candidate);
+					} else {
+						const response = await fetch(candidate, { cache: "no-store" });
+						if (!response.ok) throw new Error(`HTTP ${response.status} for ${candidate}`);
+						bytes = await response.arrayBuffer();
+					}
+					module = new WebAssembly.Module(bytes);
+					break;
+				} catch (error) {
+					lastError = error;
+				}
 			}
-			initSync({ module: new WebAssembly.Module(bytes) });
+			if (!module) {
+				throw new Error(`ssh-rs: could not load ssh_bg.wasm: ${lastError?.message ?? "unknown error"}`);
+			}
+			initSync({ module });
 		})();
 		wasmReady.set(key, ready);
 	}

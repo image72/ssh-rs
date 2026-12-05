@@ -6,7 +6,7 @@ import type { SshClient as WasmSshClient } from "../dist/ssh.js";
 export type { SshClient } from "../dist/ssh.js";
 
 export interface CreateSshClientOptions {
-	/** wasm location; `file:` URLs are supported in Node.js. */
+	/** Explicit wasm location; by default resolved relative to this module. */
 	wasmUrl?: string | URL;
 }
 
@@ -34,7 +34,7 @@ export interface SshByteStream {
 export interface SshConnectOptions {
 	/** Open TCP stream carrying SSH bytes. */
 	tcp: SshByteStream;
-	/** wasm location; `file:` URLs are supported in Node.js. */
+	/** Explicit wasm location; by default resolved relative to this module. */
 	wasmUrl?: string | URL;
 	/** Remote account name. */
 	username: string;

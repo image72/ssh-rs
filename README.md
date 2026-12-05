@@ -164,7 +164,7 @@ Options:
 | Option | Type | Notes |
 | --- | --- | --- |
 | `tcp` | `TailscaleTcpStream` | must already be open |
-| `wasmUrl` | `string \| URL` | wasm location; defaults to `ssh_bg.wasm` next to the page |
+| `wasmUrl` | `string \| URL` | optional explicit wasm location; auto-resolved by default |
 | `username` | `string` | remote user |
 | `password` | `string` | password or keyboard-interactive password |
 | `privateKey` | `string` | OpenSSH/PEM private key; optional |
@@ -175,6 +175,11 @@ Options:
 | `onError` | `(message: string) => void` | channel/transport errors |
 | `onConnected` | `() => void` | called after authentication + shell are ready |
 | `onDone` | `() => void` | called when the channel closes |
+
+When `wasmUrl` is omitted, `ssh-rs` resolves it from `import.meta.url`: first
+`./ssh_bg.wasm` next to the bundled page, then `../dist/ssh_bg.wasm` for
+unbundled source or Node.js. Pass `wasmUrl` only when the wasm is served from
+a different path, such as a CDN or a renamed asset.
 
 The returned session has:
 
@@ -195,7 +200,7 @@ wasm-bindgen client:
 ```js
 import { createSshClient } from "ssh-rs";
 
-const client = await createSshClient({ wasmUrl: "/ssh_bg.wasm" });
+const client = await createSshClient();
 
 // 1. Bind the byte transport. JS must push inbound bytes into this object.
 const transport = client.create_transport({
