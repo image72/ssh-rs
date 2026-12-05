@@ -6,15 +6,27 @@
 Browser SSH over WebAssembly: <https://github.com/image72/ssh-rs>.
 
 `ssh-rs` is a browser SSH client: a small Rust crate built with
-`wasm-bindgen` around [`russh`](https://crates.io/crates/russh). JavaScript
-owns the byte transport; Rust owns the SSH handshake, authentication, PTY and
-shell channel. The engine is transport-agnostic: the recommended adapter is
-`TailscaleTcpStream` from `@unkernel/tailscale/tcp` (TCP over DERP), but any
-duplex byte stream works.
+`wasm-bindgen` around [`russh`](https://crates.io/crates/russh) 0.65.4.
+JavaScript owns the byte transport; Rust owns the SSH handshake,
+authentication, PTY and shell channel. The engine is transport-agnostic: the
+recommended adapter is `TailscaleTcpStream` from `@unkernel/tailscale/tcp`
+(TCP over DERP), but any duplex byte stream works.
 
 The transport is exposed to `russh` as a `tokio` `AsyncRead + AsyncWrite`
 adapter, so partial reads keep byte order and the handshake can start before
 all bytes have arrived. Each `SshClient` is an independent connection.
+
+## SSH support summary
+
+| Area | Current support |
+| --- | --- |
+| SSH engine | `russh 0.65.4` (locked in `Cargo.lock`), compiled to `wasm32-unknown-unknown` |
+| Transport | SSH-2 over any caller-supplied duplex byte stream; optional Tailscale TCP adapter |
+| Authentication | password; keyboard-interactive password prompts; public key (OpenSSH/PEM, optional passphrase) |
+| Session | one interactive PTY + shell per client, `xterm-256color`, window resize, streaming stdin/stdout |
+| Host keys | SHA-256 fingerprint callback with synchronous accept/reject |
+| Crypto | `russh` default algorithms with the `ring`, `rsa` and `flate2` features |
+| Not supported | SFTP/SCP, port forwarding, agent forwarding, X11, multiple shell channels, custom keepalive/algorithm settings |
 
 ## Transport contract
 
@@ -315,5 +327,5 @@ persist passwords.
 | `src/index.d.ts` | public TypeScript types |
 | `rust/src/lib.rs` | `SshClient`, transport adapter, russh handler, auth and channel loop |
 | `build.sh` | cargo + wasm-bindgen + compression |
-| `rust/Cargo.toml` | `russh` (ring, rsa, flate2), tokio, wasm-bindgen |
+| `rust/Cargo.toml` | `russh` 0.65.4 (ring, rsa, flate2), tokio, wasm-bindgen |
 | `@unkernel/tailscale/tcp` | `TailscaleTcpStream`, the TCP-over-Tailscale byte stream |
