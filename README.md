@@ -41,6 +41,45 @@ npm install github:image72/ssh-rs
 import { connectSshRust } from "ssh-rs";
 ```
 
+## Wasm loading
+
+Normal use never calls `initSync`. Both package entry points load and
+initialize the wasm engine automatically, once per page or process:
+
+```js
+import { createSshClient, connectSshRust } from "ssh-rs";
+
+const client = await createSshClient();          // wasm is loaded here
+const session = await connectSshRust({ tcp, username, password });
+```
+
+When `wasmUrl` is omitted, the path is resolved relative to `import.meta.url`:
+
+1. `./ssh_bg.wasm` next to the bundled JavaScript (esbuild, Vite, etc.).
+2. `../dist/ssh_bg.wasm` in the package when the source runs unbundled or in
+   Node.js.
+
+In Node.js a `file:` URL is read with `fs/promises`; in browsers the same URL
+is fetched with `cache: "no-store"`. A bundler must still copy or emit
+`ssh_bg.wasm`; these default paths only work if the file is present.
+
+Pass `wasmUrl` only when the wasm lives somewhere else, such as a CDN, a
+renamed asset, or a custom asset directory:
+
+```js
+await createSshClient({ wasmUrl: "/assets/ssh_bg.wasm" });
+await createSshClient({ wasmUrl: "https://cdn.example.com/ssh/ssh_bg.wasm" });
+
+// Node.js: a file: URL is supported.
+await createSshClient({ wasmUrl: new URL("./ssh_bg.wasm", import.meta.url) });
+```
+
+| Entry point | Wasm initialization |
+| --- | --- |
+| `connectSshRust()` | automatic |
+| `createSshClient()` | automatic |
+| importing generated `dist/ssh.js` directly | manual `initSync` |
+
 ## Build
 
 From the package root:
@@ -65,7 +104,7 @@ It writes `dist/`:
 
 | File | Purpose |
 | --- | --- |
-| `ssh.js` | `wasm-bindgen` glue (`initSync`, `SshClient`) |
+| `ssh.js` | raw `wasm-bindgen` glue (advanced; package entry initializes it) |
 | `ssh_bg.wasm` | the SSH engine |
 | `ssh_bg.wasm.br` / `.gz` | pre-compressed payloads |
 
@@ -76,8 +115,9 @@ sends the stale compressed copy first.
 
 ## Node.js login test
 
-The library accepts a `file:` wasm URL in Node.js, so no HTTP server is
-needed for the engine. The test script provides a `node:net` byte stream:
+The test script relies on the automatic `file:` wasm loading described
+above, so no HTTP server is needed for the engine. It provides a `node:net`
+byte stream:
 
 ```sh
 SSH_USER=$USER SSH_PRIVATE_KEY_PATH=$HOME/.ssh/id_ed25519 npm run test:login
@@ -176,10 +216,8 @@ Options:
 | `onConnected` | `() => void` | called after authentication + shell are ready |
 | `onDone` | `() => void` | called when the channel closes |
 
-When `wasmUrl` is omitted, `ssh-rs` resolves it from `import.meta.url`: first
-`./ssh_bg.wasm` next to the bundled page, then `../dist/ssh_bg.wasm` for
-unbundled source or Node.js. Pass `wasmUrl` only when the wasm is served from
-a different path, such as a CDN or a renamed asset.
+See [Wasm loading](#wasm-loading) for the default resolution order and for
+when `wasmUrl` is needed.
 
 The returned session has:
 
@@ -227,9 +265,9 @@ transport.closeTransport();
 `create_transport()` has not been called, if both credentials are empty, or
 if the host key callback rejects the server key.
 
-Only code that imports the generated `dist/ssh.js` directly needs to call
-`initSync` itself; `connectSshRust()` and `createSshClient()` handle wasm
-initialization for you.
+Only code that imports the generated `dist/ssh.js` file directly needs to
+call `initSync` itself. `connectSshRust()` and `createSshClient()` handle wasm
+initialization for you; see [Wasm loading](#wasm-loading).
 
 ## Host key verification
 
