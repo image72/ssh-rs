@@ -16,7 +16,8 @@ The transport is exposed to `russh` as a `tokio` `AsyncRead + AsyncWrite`
 adapter, so partial reads keep byte order and the handshake can start before
 all bytes have arrived. Each `SshClient` is an independent connection.
 
-## SSH support summary
+<details>
+<summary><strong>SSH support summary</strong> (russh 0.65.4)</summary>
 
 | Area | Current support |
 | --- | --- |
@@ -27,6 +28,8 @@ all bytes have arrived. Each `SshClient` is an independent connection.
 | Host keys | SHA-256 fingerprint callback with synchronous accept/reject |
 | Crypto | `russh` default algorithms with the `ring`, `rsa` and `flate2` features |
 | Not supported | SFTP/SCP, port forwarding, agent forwarding, X11, multiple shell channels, custom keepalive/algorithm settings |
+
+</details>
 
 ## Transport contract
 
