@@ -72,6 +72,13 @@ mkdir -p "$here/dist"
 	"$here/rust/target/wasm32-unknown-unknown/release/ssh.wasm"
 
 wasm="$here/dist/ssh_bg.wasm"
+
+# wasm-opt shrinks the engine by ~40% (Binaryen). Optional: if it is not
+# installed the build keeps the larger, unoptimized wasm.
+if command -v wasm-opt >/dev/null 2>&1; then
+	wasm-opt -Oz "$wasm" -o "$wasm"
+fi
+
 rm -f "$wasm.br" "$wasm.gz"
 if command -v brotli >/dev/null 2>&1; then
 	brotli -q 11 -f -o "$wasm.br" "$wasm"

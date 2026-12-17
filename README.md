@@ -145,6 +145,9 @@ The script (`build.sh`) needs:
 - `brotli` and `gzip` for the compressed artifacts; `npm run check` and
   releases validate both. Without them the build still produces the raw wasm
   and the demo's static server falls back to it.
+- `wasm-opt` (Binaryen) is optional; when present the build runs
+  `wasm-opt -Oz` on the engine, shrinking it by roughly 40%. Without it the
+  build keeps the larger, unoptimized wasm.
 
 Cargo is invoked with `--locked`, so `rust/Cargo.lock` is the dependency
 record for the wasm engine.
