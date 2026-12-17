@@ -30,6 +30,33 @@ function capture(command, args) {
 	return execFileSync(command, args, { cwd: root, encoding: "utf8" }).trim();
 }
 
+function releaseNotes() {
+	const tags = capture("git", ["tag", "--sort=-v:refname"])
+		.split("\n")
+		.map((line) => line.trim())
+		.filter(Boolean);
+	const previous = tags.find((candidate) => candidate !== tag) ?? null;
+	const range = previous ? `${previous}..HEAD` : "HEAD";
+	const commits = capture("git", ["log", "--reverse", "--pretty=- %s (%h)", range])
+		.split("\n")
+		.map((line) => line.trimEnd())
+		.filter((line) => line && !/^-\s+(Bump version to|Rebuild minified bundle)/.test(line));
+	return [
+		`ssh-rs ${tag}: browser SSH over WebAssembly.`,
+		"",
+		"## Changes",
+		"",
+		...(commits.length > 0 ? commits : ["- initial release"]),
+		"",
+		"## Install",
+		"",
+		`Install the compiled npm tarball with \`npm install ./${tarball}\`.`,
+		"Use `ssh_bg.wasm` directly, or the pre-compressed `.br`/`.gz` copies.",
+		"",
+		"Artifacts are listed in `SHA256SUMS`.",
+	].join("\n");
+}
+
 if (capture("git", ["status", "--porcelain"]) !== "") {
 	throw new Error("release: working tree is dirty; commit or discard changes first");
 }
@@ -70,14 +97,7 @@ try {
 	const checksums = join(temp, "SHA256SUMS");
 	await writeFile(checksums, `${hashes.join("\n")}\n`);
 
-	const notes = [
-		`ssh-rs ${tag}: browser SSH over WebAssembly.`,
-		"",
-		`Install the compiled npm tarball with \`npm install ./${tarball}\`.`,
-		"Use `ssh_bg.wasm` directly, or the pre-compressed `.br`/`.gz` copies.",
-		"",
-		"Artifacts are listed in `SHA256SUMS`.",
-	].join("\n");
+	const notes = releaseNotes();
 	const upload = [...files, checksums];
 
 	const existing = (() => {
@@ -90,6 +110,7 @@ try {
 	})();
 	if (existing) {
 		run("gh", ["release", "upload", tag, ...upload, "--clobber"]);
+		run("gh", ["release", "edit", tag, "--title", `ssh-rs ${tag}`, "--notes", notes]);
 	} else {
 		run("gh", [
 			"release",
