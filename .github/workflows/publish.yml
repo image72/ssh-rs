@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026 ssh-rs contributors
+#
+# Publishes the prebuilt package to GitHub Packages on every vX.Y.Z tag and on
+# manual dispatch. GitHub Packages only accepts scoped names, so the package is
+# published as @image72/ssh-rs; the repository package name stays `ssh-rs`.
+# dist/ is committed, so --ignore-scripts skips the Rust build.
+
+name: publish
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://npm.pkg.github.com
+          scope: "@image72"
+      - run: npm pkg set name="@image72/ssh-rs"
+      - run: npm publish --ignore-scripts
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
