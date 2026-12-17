@@ -78,6 +78,19 @@ npm install github:image72/ssh-rs
 import { connectSshRust } from "ssh-rs";
 ```
 
+### Direct browser use (no bundler)
+
+`dist/ssh-rs.min.js` is a self-contained minified ESM bundle of the entry
+point and the wasm-bindgen glue. Serve it next to `ssh_bg.wasm` and import it
+straight from the page:
+
+```html
+<script type="module">
+	import { connectSshRust } from "./dist/ssh-rs.min.js";
+	// ssh_bg.wasm is fetched automatically relative to ssh-rs.min.js.
+</script>
+```
+
 ## Wasm loading
 
 Normal use never calls `initSync`. Both package entry points load and
@@ -157,6 +170,7 @@ It writes `dist/`:
 | File | Purpose |
 | --- | --- |
 | `ssh.js` | raw `wasm-bindgen` glue (advanced; package entry initializes it) |
+| `ssh-rs.min.js` | minified single-file ESM bundle of the entry + glue, for direct browser use |
 | `ssh_bg.wasm` | the SSH engine |
 | `ssh_bg.wasm.br` / `.gz` | pre-compressed payloads |
 

@@ -50,6 +50,14 @@ for (const [name, decompress] of compressed) {
 const glue = await readFile(join(dist, "ssh.js"), "utf8");
 if (!glue.includes("export")) fail("ssh.js has no exports");
 
+const min = await readFile(join(dist, "ssh-rs.min.js"), "utf8").catch(() => null);
+if (min) {
+	if (!min.includes("connectSshRust")) fail("ssh-rs.min.js is missing connectSshRust");
+	if (/\bfrom\s*["'][^./]/.test(min)) fail("ssh-rs.min.js still has a bare import");
+} else {
+	console.warn("check-dist: ssh-rs.min.js is absent; esbuild was not available");
+}
+
 console.log(
 	`check-dist: ${pkg.name}@${pkg.version}, wasm ${wasm.length} bytes, available compressed artifacts match`,
 );

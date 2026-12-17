@@ -84,13 +84,22 @@ if command -v brotli >/dev/null 2>&1; then
 	brotli -q 11 -f -o "$wasm.br" "$wasm"
 fi
 if command -v gzip >/dev/null 2>&1; then
-		# -n keeps the timestamp and filename out of the gzip header so the
-		# published artifact is reproducible.
-		gzip -9 -n -c "$wasm" >"$wasm.gz"
+	# -n keeps the timestamp and filename out of the gzip header so the
+	# published artifact is reproducible.
+	gzip -9 -n -c "$wasm" >"$wasm.gz"
+fi
+
+# Minified single-file ESM bundle for direct browser use. import.meta.url must
+# stay live so ssh_bg.wasm resolves next to this file. Skipped without esbuild.
+if command -v esbuild >/dev/null 2>&1; then
+	esbuild "$here/src/index.mjs" --bundle --minify --format=esm \
+		--platform=browser --target=es2022 \
+		--outfile="$here/dist/ssh-rs.min.js" --sourcemap >/dev/null
 fi
 
 size=$(wc -c <"$wasm" | tr -d ' ')
 printf 'ssh_bg.wasm: %s bytes' "$size"
 [ -f "$wasm.br" ] && printf ', brotli %s bytes' "$(wc -c <"$wasm.br" | tr -d ' ')"
 [ -f "$wasm.gz" ] && printf ', gzip %s bytes' "$(wc -c <"$wasm.gz" | tr -d ' ')"
+[ -f "$here/dist/ssh-rs.min.js" ] && printf '; ssh-rs.min.js %s bytes' "$(wc -c <"$here/dist/ssh-rs.min.js" | tr -d ' ')"
 printf '\n'
