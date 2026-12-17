@@ -1,0 +1,23 @@
+{
+	"name": "ssh-rs-demo",
+	"version": "0.3.2",
+	"private": true,
+	"description": "Browser and Node.js demos for ssh-rs: a browser Tailscale node with a WASM SSH terminal, and a headless Node SSH client over plain TCP.",
+	"type": "module",
+	"license": "MIT",
+	"engines": {
+		"node": ">=24"
+	},
+	"scripts": {
+		"demo:node": "node test-node.mjs",
+		"demo:build": "node build.mjs",
+		"demo:serve": "npx --yes serve -l 8788 dist",
+		"demo": "npm run demo:build && npm run demo:serve"
+	},
+	"devDependencies": {
+		"@image72/tailscale": "github:image72/tailscale",
+		"@wterm/dom": "^0.6.1",
+		"esbuild": "^0.28.2",
+		"ssh-rs": "file:.."
+	}
+}

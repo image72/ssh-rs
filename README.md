@@ -9,7 +9,7 @@ Browser and Node.js SSH over WebAssembly: <https://github.com/image72/ssh-rs>.
 `wasm-bindgen` around [`russh`](https://crates.io/crates/russh) 0.65.4.
 JavaScript owns the byte transport; Rust owns the SSH handshake,
 authentication, PTY and shell channel. The engine is transport-agnostic: the
-recommended adapter is `TailscaleTcpStream` from `@unkernel/tailscale/tcp`
+recommended adapter is `TailscaleTcpStream` from `@image72/tailscale/tcp`
 (TCP over DERP), but any duplex byte stream works.
 
 The transport is exposed to `russh` as a `tokio` `AsyncRead + AsyncWrite`
@@ -26,9 +26,11 @@ Node.js version is **24**.
 | Modern browser | `fetch()` of `ssh_bg.wasm` next to the bundled page | WebAssembly, `fetch`, `TextDecoder`; the bundler must emit or copy `ssh_bg.wasm` |
 | Node.js 24+ | `fs/promises` reads the `file:` URL | ESM; no HTTP server or native addon is needed for the engine |
 
-The browser demo is a browser-only page (DOM + WTerm); the `ssh-rs` package
-itself has no DOM dependency and works in both runtimes through the same
-`connectSshRust()` / `createSshClient()` API.
+The browser demo (`demo/`, DOM + WTerm) is a browser-only page; the `ssh-rs`
+package itself has no DOM dependency and works in both runtimes through the
+same `connectSshRust()` / `createSshClient()` API. The demos live in `demo/`:
+a headless Node SSH client (`demo/test-node.mjs`) and the browser Tailscale +
+SSH page (`demo/index.html` + `demo/main.js`). See `demo/README.md`.
 
 <details>
 <summary><strong>SSH support summary</strong> (russh 0.65.4)</summary>
@@ -59,7 +61,7 @@ interface SshByteStream {
 }
 ```
 
-`TailscaleTcpStream` from `@unkernel/tailscale/tcp` is the recommended
+`TailscaleTcpStream` from `@image72/tailscale/tcp` is the recommended
 implementation. The SSH package does not import the Tailscale client.
 `connectSshRust()` replaces `onTcpData`, `onEnd` and `onClose` while the
 session is active, restores the previous handlers on every exit path, and uses
@@ -130,9 +132,9 @@ From the package root:
 npm run build
 ```
 
-In the unkernel workspace, `npm run demo:ssh` (or `npm run build -w ssh-rs`)
-builds the engine; `npm run demo:build` copies the wasm into the demo
-directory.
+The demos live in `demo/`. `npm run demo:build` bundles the browser page and
+copies this `dist/` into `demo/dist/`; `npm run demo` then serves it with
+`npx serve`. See `demo/README.md`.
 
 The script (`build.sh`) needs:
 
@@ -142,7 +144,7 @@ The script (`build.sh`) needs:
 - Zig 0.17+ for the C toolchain (`ring` has no wasm32 C library otherwise),
 - `brotli` and `gzip` for the compressed artifacts; `npm run check` and
   releases validate both. Without them the build still produces the raw wasm
-  and `demo/serve.mjs` falls back to it.
+  and the demo's static server falls back to it.
 
 Cargo is invoked with `--locked`, so `rust/Cargo.lock` is the dependency
 record for the wasm engine.
@@ -155,10 +157,10 @@ It writes `dist/`:
 | `ssh_bg.wasm` | the SSH engine |
 | `ssh_bg.wasm.br` / `.gz` | pre-compressed payloads |
 
-In the unkernel workspace, `npm run demo:build` copies the wasm into
-`demo/dist/` and bundles the page. The wasm is fetched with
-`cache: "no-store"`; always rebuild the `.br`/`.gz` files when the wasm
-changes, otherwise `serve.mjs` sends the stale compressed copy first.
+`npm run demo:build` copies the wasm into `demo/dist/` and bundles the page.
+The wasm is fetched with `cache: "no-store"`; always rebuild the `.br`/`.gz`
+files when the wasm changes, otherwise the static server sends the stale
+compressed copy first.
 
 ## Node.js login test
 
@@ -207,9 +209,19 @@ The package entry (`src/index.mjs`) loads the wasm once, wires the transport
 into the Rust client, and returns a small session object.
 
 ```js
-import { TailscaleClient } from "@unkernel/tailscale";
-import { TailscaleTcpStream } from "@unkernel/tailscale/tcp";
+import { TailscaleClient } from "@image72/tailscale";
+import { TailscaleTcpStream } from "@image72/tailscale/tcp";
 import { connectSshRust } from "ssh-rs";
+// `term` is a terminal emulator you create; the example uses WTerm
+// (https://wterm.dev): `npm install @wterm/dom`. Any terminal with
+// `write(Uint8Array)`, `onData` and `onResize` works.
+import { WTerm } from "@wterm/dom";
+import "@wterm/dom/css";
+
+// Mount and start the terminal; the page needs
+// <div id="terminal"></div> and the WTerm CSS above.
+const term = new WTerm(document.getElementById("terminal"));
+await term.init();
 
 // `client` is a started TailscaleClient with a 100.x address; see the
 // package README for login and lifecycle.
@@ -233,6 +245,7 @@ const session = await connectSshRust({
   // closeTimeoutMs: 3000,     // optional; defaults to 3000 ms
   onHostKey(fingerprint, algorithm) {
     // Required and synchronous: return true only for a key the user trusts.
+    // Browser global: store the fingerprint you trust under "host-key".
     return localStorage.getItem("host-key") === fingerprint;
   },
   onData(bytes) {
@@ -418,4 +431,5 @@ connection; do not persist secrets.
 | `rust/src/lib.rs` | `SshClient`, transport adapter, russh handler, auth and channel loop |
 | `build.sh` | cargo + wasm-bindgen + compression |
 | `rust/Cargo.toml` | `russh` 0.65.4 (ring, rsa, flate2), tokio, wasm-bindgen |
-| `@unkernel/tailscale/tcp` | `TailscaleTcpStream`, the TCP-over-Tailscale byte stream |
+| `demo/` | browser demo (Tailscale + WTerm) and headless Node demo |
+| `@image72/tailscale/tcp` | `TailscaleTcpStream`, the TCP-over-Tailscale byte stream |

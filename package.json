@@ -40,6 +40,10 @@
     "build": "sh build.sh",
     "check": "node scripts/check-dist.mjs",
     "test:login": "node scripts/test-node-login.mjs",
+    "demo:node": "npm --prefix demo run demo:node",
+    "demo:build": "npm --prefix demo run demo:build",
+    "demo:serve": "npm --prefix demo run demo:serve",
+    "demo": "npm --prefix demo run demo",
     "pack": "npm run build && npm run check && npm pack --ignore-scripts",
     "prepublishOnly": "npm run pack",
     "release": "node scripts/release.mjs"
