@@ -10,6 +10,7 @@
 	},
 	"scripts": {
 		"demo:node": "node test-node.mjs",
+		"demo:interactive": "node test-node-interactive.mjs",
 		"demo:build": "node build.mjs",
 		"demo:serve": "npx --yes serve -l 8788 dist",
 		"demo": "npm run demo:build && npm run demo:serve"
@@ -17,6 +18,7 @@
 	"devDependencies": {
 		"@image72/tailscale": "github:image72/tailscale",
 		"@wterm/dom": "^0.6.1",
+		"blessed": "^0.1.81",
 		"esbuild": "^0.28.2",
 		"ssh-rs": "file:.."
 	}

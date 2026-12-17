@@ -3,10 +3,14 @@
 
 # ssh-rs demos
 
-Two demos of [`ssh-rs`](https://github.com/image72/ssh-rs): a headless Node.js
-SSH client, and a browser page that runs a full Tailscale node with a WASM SSH
-terminal. `ssh-rs` is the parent repository (`file:..`), so the engine's
-`dist/` is shared — no separate install step is needed for the wasm.
+Three demos of [`ssh-rs`](https://github.com/image72/ssh-rs): a headless
+Node.js SSH client, an interactive TUI client, and a browser page that runs a
+full Tailscale node with a WASM SSH terminal. `ssh-rs` is the parent repository
+(`file:..`), so the engine's `dist/` is shared — no separate install step is
+needed for the wasm.
+
+See [TEST-REPORT.md](./TEST-REPORT.md) for the memory, concurrency and TUI
+test results.
 
 ## Node SSH demo (`test-node.mjs`)
 
@@ -37,6 +41,26 @@ connection is retried.
 For the tailnet variant, wrap a `TailscaleTcpStream` from
 `@image72/tailscale/tcp` instead of the `net.Socket` below — `connectSshRust()`
 only needs a byte stream, it does not care where it comes from.
+
+## Interactive TUI demo (`test-node-interactive.mjs`)
+
+A terminal UI (blessed) around the same `connectSshRust()` call: status header,
+scrolling PTY transcript, live memory + latency readout, and a local command
+bar. Keystrokes go straight to the remote shell; `Ctrl+O` opens the command
+bar, `Ctrl+C` quits.
+
+```sh
+SSH_USER=$USER SSH_PRIVATE_KEY_PATH=$HOME/.ssh/id_ed25519 npm run demo:interactive
+```
+
+Command bar: `ping` (round-trip latency), `mem` (memory snapshot),
+`resize`, `clear`, `help`, `quit`. Env: `SSH_HOST`, `SSH_PORT`, `SSH_USER`,
+`SSH_PASSWORD` or `SSH_PRIVATE_KEY_PATH`/`SSH_PRIVATE_KEY_PASSPHRASE`,
+`SSH_HOST_KEY`, `SSH_TRUST_HOST_KEY=1`, `SSH_TIMEOUT_MS`,
+`SSH_MEM_INTERVAL_MS` (stats refresh, default 1000 ms).
+
+The transcript is line-oriented, not a VT emulator: remote ANSI/OSC sequences
+are passed through as text, so use the browser demo for full-screen programs.
 
 ## Browser demo (`index.html` + `main.js`)
 
@@ -89,7 +113,9 @@ To serve on another port: `npx serve -l <port> dist`.
 | Path | Role |
 | --- | --- |
 | `test-node.mjs` | headless Node SSH demo over plain TCP |
+| `test-node-interactive.mjs` | interactive TUI SSH demo (blessed) |
 | `index.html` | browser demo shell (Alpine UI + SSH dialog) |
 | `main.js` | browser demo logic (Tailscale + WTerm + ssh-rs) |
 | `build.mjs` | verify wasm + esbuild bundle + copy artifacts |
+| `TEST-REPORT.md` | memory, concurrency and TUI test report |
 | `package.json` | demo deps and scripts |

@@ -41,6 +41,7 @@
     "check": "node scripts/check-dist.mjs",
     "test:login": "node scripts/test-node-login.mjs",
     "demo:node": "npm --prefix demo run demo:node",
+    "demo:interactive": "npm --prefix demo run demo:interactive",
     "demo:build": "npm --prefix demo run demo:build",
     "demo:serve": "npm --prefix demo run demo:serve",
     "demo": "npm --prefix demo run demo",
