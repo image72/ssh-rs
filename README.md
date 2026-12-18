@@ -78,6 +78,32 @@ npm install github:image72/ssh-rs
 import { connectSshRust } from "ssh-rs";
 ```
 
+### From GitHub Packages
+
+The package is also published to GitHub Packages as `@image72/ssh-rs` (GitHub
+Packages only accepts scoped names). It is published by the
+`.github/workflows/publish.yml` workflow on `v*` tags. Add a `.npmrc` with the
+`@image72` scope and a token that has `read:packages`:
+
+```sh
+@image72:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
+```
+
+```sh
+npm install @image72/ssh-rs
+```
+
+To keep the import name `ssh-rs`, alias it in your `package.json`:
+
+```json
+{
+  "dependencies": {
+    "ssh-rs": "npm:@image72/ssh-rs@0.3.3"
+  }
+}
+```
+
 ### Direct browser use (no bundler)
 
 `dist/ssh-rs.min.js` is a self-contained minified ESM bundle of the entry
