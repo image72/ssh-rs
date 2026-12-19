@@ -40,6 +40,7 @@
     "build": "sh build.sh",
     "check": "node scripts/check-dist.mjs",
     "test:login": "node scripts/test-node-login.mjs",
+    "test:exec": "node scripts/test-node-exec.mjs",
     "demo:node": "npm --prefix demo run demo:node",
     "demo:interactive": "npm --prefix demo run demo:interactive",
     "demo:build": "npm --prefix demo run demo:build",

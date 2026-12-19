@@ -40,10 +40,10 @@ SSH page (`demo/index.html` + `demo/main.js`). See `demo/README.md`.
 | SSH engine | `russh 0.65.4` (locked in `Cargo.lock`), compiled to `wasm32-unknown-unknown` |
 | Transport | SSH-2 over any caller-supplied duplex byte stream; optional Tailscale TCP adapter |
 | Authentication | password; keyboard-interactive password prompts; public key (OpenSSH/PEM, optional passphrase) |
-| Session | one interactive PTY + shell per client, `xterm-256color`, window resize, streaming stdin/stdout |
-| Host keys | SHA-256 fingerprint callback with synchronous accept/reject |
+| Session | one interactive PTY + shell per client, `xterm-256color`, window resize, streaming stdin/stdout; or one exec channel (`command`) with separate stdout/stderr and an exit status |
+| Host keys | SHA-256 fingerprint callback with synchronous **or** Promise-based accept/reject |
 | Crypto | `russh` default algorithms with the `ring`, `rsa` and `flate2` features |
-| Not supported | SFTP/SCP, port forwarding, agent forwarding, X11, multiple shell channels, custom keepalive/algorithm settings |
+| Not supported | SFTP/SCP, port forwarding, agent forwarding, X11, multiple concurrent channels per client, custom keepalive/algorithm settings |
 
 </details>
 
@@ -320,15 +320,17 @@ Options:
 | `password` | optional; `""` | password or keyboard-interactive password |
 | `privateKey` | optional; `""` | OpenSSH/PEM private key |
 | `privateKeyPassphrase` | optional; `""` | passphrase for `privateKey` |
+| `command` | optional; `""` | non-empty opens an exec channel (no PTY) instead of a shell |
 | `cols` | optional; `80` | non-positive or omitted values use `80` |
 | `rows` | optional; `24` | non-positive or omitted values use `24` |
 | `connectTimeoutMs` | optional; `20000` ms | TCP/SSH handshake, authentication and PTY/shell setup |
 | `closeTimeoutMs` | optional; `3000` ms | bounded wait for channel teardown |
-| `onHostKey` | **required** | `(fp, algorithm) => boolean`, synchronous |
-| `onData` | **required** | `(bytes: Uint8Array) => void`, PTY output |
+| `onHostKey` | **required** | `(fp, algorithm) => boolean \| Promise<boolean>`; a Promise is awaited inside the handshake |
+| `onData` | **required** | `(bytes: Uint8Array) => void`, PTY output or exec stdout |
+| `onStderr` | optional; no-op | exec stderr; without `command` the streams stay merged on `onData` |
 | `onError` | optional; no-op | first channel/transport error |
 | `onConnected` | optional; no-op | called after authentication + shell setup |
-| `onDone` | optional; no-op | called at most once when the channel closes |
+| `onDone` | optional; no-op | `(exit?: { code, signal }) => void`, at most once on channel close |
 
 One of `password` or `privateKey` must be non-empty after defaults are
 applied; otherwise `connectSshRust()` rejects before opening a session.
@@ -348,8 +350,43 @@ The returned session has:
 - `stream` — the `TailscaleTcpStream`, so callers can remove it from their
   connection table.
 
-`onDone` is called at most once. Calling `close()` twice is safe, and the
-bridge restores the stream's original callbacks after teardown.
+`onDone` is called at most once, with `{ code, signal }`: `code` is the
+exit status the server reported (or `null`), `signal` the exit signal name
+(or `null`). A PTY shell usually reports neither, so both are `null` there.
+Calling `close()` twice is safe, and the bridge restores the stream's
+original callbacks after teardown.
+
+### `execSshCommand()`
+
+For a one-shot command (collect stdout, stderr and the exit status without a
+PTY), `execSshCommand()` wraps `connectSshRust({ command })`:
+
+```js
+import { execSshCommand } from "ssh-rs";
+
+const result = await execSshCommand({
+  tcp: stream,
+  username: "image72",
+  privateKey,
+  command: "systemctl status nginx",
+  stdin: "optional stdin bytes",
+  onHostKey: async (fingerprint) => confirm(`Trust ${fingerprint}?`),
+});
+
+if (result.code !== 0) throw new Error(`ssh exited ${result.code}: ${result.stderrText}`);
+console.log(result.stdoutText);
+```
+
+It resolves to `{ stdout, stderr, stdoutText, stderrText, code, signal }`.
+`onData`/`onStderr` may be supplied to stream output live; the output is
+always collected internally too. A rejected host key (sync or async) throws
+`Error("host key rejected")`.
+
+### Debug tracing
+
+A build with `SSH_RS_DEBUG=1 npm run build` compiles in verbose client-side
+tracing (channel messages, exit status, exec requests) to the browser/Node
+console, roughly like `ssh -v`. The default build carries no logging code.
 
 ### Low level: `SshClient`
 
@@ -421,9 +458,10 @@ initialization for you; see [Wasm loading](#wasm-loading).
 fingerprint (for example `SHA256:OZAF… ed25519`) and a second
 `algorithm` argument with the full server key algorithm name (including its
 `ssh-` prefix when present). The fingerprint is the stable display/pinning
-value; use `algorithm` when you need the protocol name. It is called
-**synchronously during the handshake**, so it cannot await a dialog. The demo
-pattern is:
+value; use `algorithm` when you need the protocol name. The callback runs
+during the handshake and may either return a boolean synchronously or return
+a `Promise<boolean>` (for a trust dialog), which the handshake awaits. The
+demo pattern is:
 
 1. return `true` if the fingerprint matches the pinned value;
 2. otherwise remember `{ storageKey, fingerprint }` and return `false`;
@@ -448,13 +486,14 @@ connection; do not persist secrets.
 
 ## Limitations
 
-- One shell channel per `SshClient`; create a new client to reconnect.
+- One channel (shell or exec) per `SshClient`; create a new client to
+  reconnect. No concurrent channels on one connection yet.
 - No SFTP/SCP, port forwarding, agent forwarding or X11.
 - The PTY type is fixed to `xterm-256color`.
 - Keepalive/compression settings are `russh` defaults; the demo does not
   expose them.
-- The host-key callback is synchronous by design (it runs inside russh's
-  handshake).
+- An async `onHostKey` Promise that never settles blocks the handshake until
+  `connectTimeoutMs` fires; give trust dialogs their own timeout too.
 - Handshake and authentication time out after `connectTimeoutMs` (default
   20 s); the transport is closed so a server that keeps the socket open after
   rejecting credentials cannot leave the session pending.
@@ -469,7 +508,7 @@ connection; do not persist secrets.
 
 | Path | Role |
 | --- | --- |
-| `src/index.mjs` | high-level JS bridge (`connectSshRust`) |
+| `src/index.mjs` | high-level JS bridge (`connectSshRust`, `execSshCommand`) |
 | `src/index.d.ts` | public TypeScript types |
 | `rust/src/lib.rs` | `SshClient`, transport adapter, russh handler, auth and channel loop |
 | `build.sh` | cargo + wasm-bindgen + compression |

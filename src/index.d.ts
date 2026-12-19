@@ -53,6 +53,12 @@ export interface SshConnectOptions {
 	privateKey?: string;
 	/** Optional; defaults to `""`; passphrase for `privateKey`. */
 	privateKeyPassphrase?: string;
+	/**
+	 * Optional; defaults to `""`. When non-empty the channel runs `command`
+	 * through the remote user's shell (exec request) instead of opening an
+	 * interactive PTY + shell.
+	 */
+	command?: string;
 	/** Optional; defaults to `80` when omitted or non-positive. */
 	cols?: number;
 	/** Optional; defaults to `24` when omitted or non-positive. */
@@ -62,21 +68,32 @@ export interface SshConnectOptions {
 	/** Optional; defaults to `3000` ms for channel teardown and queue drain. */
 	closeTimeoutMs?: number;
 	/**
-	 * Required synchronous host-key decision; return false to reject the key.
+	 * Required host-key decision; return or resolve false to reject the key.
+	 * A Promise result is awaited inside the handshake (for a trust dialog).
 	 *
 	 * `fingerprint` is OpenSSH's `SHA256:<base64> <short type>` display form.
 	 * `algorithm` is the full server key algorithm name, including its
 	 * `ssh-` prefix when present.
 	 */
-	onHostKey: (fingerprint: string, algorithm: string) => boolean;
-	/** Required PTY output callback. */
+	onHostKey: (fingerprint: string, algorithm: string) => boolean | Promise<boolean>;
+	/** Required PTY output callback, or exec stdout when `command` is set. */
 	onData: (bytes: Uint8Array) => void;
+	/**
+	 * Optional exec stderr callback. Only meaningful with `command`; without
+	 * it the streams stay merged on `onData`. When omitted on an exec
+	 * channel, stderr falls back to `onData`.
+	 */
+	onStderr?: (bytes: Uint8Array) => void;
 	/** Optional; defaults to no-op; first channel/transport error. */
 	onError?: (message: string) => void;
 	/** Optional; defaults to no-op; called after authentication and shell setup. */
 	onConnected?: () => void;
-	/** Optional; defaults to no-op; called at most once when the channel closes. */
-	onDone?: () => void;
+	/**
+	 * Optional; defaults to no-op; called at most once when the channel
+	 * closes. `code` is the server-reported exit status or `null`, `signal`
+	 * the exit signal name or `null`.
+	 */
+	onDone?: (exit?: { code: number | null; signal: string | null }) => void;
 }
 
 export interface SshSession {
@@ -84,7 +101,7 @@ export interface SshSession {
 	stream: SshByteStream;
 	/** Queue stdin; false means the input was rejected or the session is closing. */
 	write(data: string | Uint8Array): boolean;
-	/** Send a PTY window-change; rows first, then columns. */
+	/** Send a PTY window-change; rows first, then columns. A no-op on an exec channel. */
 	resize(rows: number, cols: number): void;
 	/**
 	 * Send SSH EOF and Close, then resolve after the channel completes and the
@@ -102,3 +119,41 @@ export interface SshSession {
  * rejected connection cannot be reused.
  */
 export function connectSshRust(options: SshConnectOptions): Promise<SshSession>;
+
+export interface SshExecResult {
+	/** Raw stdout bytes. */
+	stdout: Uint8Array;
+	/** Raw stderr bytes. */
+	stderr: Uint8Array;
+	/** UTF-8 decoded stdout. */
+	stdoutText: string;
+	/** UTF-8 decoded stderr. */
+	stderrText: string;
+	/** The exit status, or `null` when the server reported none. */
+	code: number | null;
+	/** The exit signal name, or `null`. */
+	signal: string | null;
+}
+
+export interface SshExecOptions extends Omit<SshConnectOptions, "command" | "onData" | "onStderr"> {
+	/** Required; run through the remote user's shell (exec request). */
+	command: string;
+	/** Optional stdin fed to the command. */
+	stdin?: string | Uint8Array;
+	/** Optional; output is always collected internally too. */
+	onData?: (bytes: Uint8Array) => void;
+	/** Optional; output is always collected internally too. */
+	onStderr?: (bytes: Uint8Array) => void;
+}
+
+/**
+ * Run a single command over SSH and collect its output and exit status.
+ *
+ * Opens an exec channel (no PTY), feeds `stdin` when given, and resolves once
+ * the channel closes. `onData`/`onStderr` may be omitted; output is collected
+ * internally regardless and both callbacks are still honored when supplied.
+ *
+ * Throws `Error("host key rejected")` when `onHostKey` rejects, and `Error`
+ * when `command` is empty.
+ */
+export function execSshCommand(options: SshExecOptions): Promise<SshExecResult>;

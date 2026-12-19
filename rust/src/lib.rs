@@ -30,17 +30,28 @@ use base64::Engine as _;
 use js_sys::Uint8Array;
 use russh::client::{self, AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::{self, PrivateKeyWithHashAlg, PublicKeyBase64, PublicKeyOrCertificate};
-use russh::{Channel, ChannelMsg, MethodKind};
+use russh::{Channel, ChannelMsg, MethodKind, Sig};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::spawn_local;
+use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 #[global_allocator]
 static ALLOC: lol_alloc::LockedAllocator<lol_alloc::FreeListAllocator> =
     lol_alloc::LockedAllocator::new(lol_alloc::FreeListAllocator::new());
+
+/// Compile-time debug tracing, gated on `SSH_RS_DEBUG` at build time so the
+/// release wasm carries no logging code or string literals. Enable with
+/// `SSH_RS_DEBUG=1 npm run build`.
+macro_rules! debug_log {
+    ($($arg:tt)*) => {
+        if option_env!("SSH_RS_DEBUG").is_some() {
+            web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!($($arg)*)));
+        }
+    };
+}
 
 const MAX_READ_BUFFER: usize = 4 << 20;
 
@@ -281,9 +292,33 @@ fn call_transport_close(id: u64) {
 // russh handler
 // ---------------------------------------------------------------------------
 
-/// russh client handler: only host-key verification is exposed to JS.
+/// russh client handler: host-key verification plus exec exit status, both
+/// surfaced out of band (not as channel messages).
 struct SshHandler {
     on_host_key: Option<js_sys::Function>,
+    exit: Arc<Mutex<ExitInfo>>,
+}
+
+/// Marks a future `Send` for `Handler::check_server_key`, whose signature
+/// requires `+ Send` even though `JsFuture` is single-threaded (`Rc` inside).
+///
+/// Safety: this crate only compiles for single-threaded
+/// `wasm32-unknown-unknown`, where russh-util spawns the session with
+/// `spawn_local` and never moves a future across threads. The wrapper must
+/// never be used on a multi-threaded target.
+struct AssertSend<F>(F);
+
+unsafe impl<F> Send for AssertSend<F> {}
+
+impl<F: std::future::Future> std::future::Future for AssertSend<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: the wrapper is structural: pinning `self` pins `self.0`,
+        // and the field is never moved out.
+        let inner = unsafe { self.map_unchecked_mut(|wrapper| &mut wrapper.0) };
+        inner.poll(cx)
+    }
 }
 
 impl Handler for SshHandler {
@@ -293,20 +328,57 @@ impl Handler for SshHandler {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> impl std::future::Future<Output = std::result::Result<bool, Self::Error>> + Send {
-        // Sync JS callback: accepted decides before this future is awaited.
+        // The callback may return a boolean synchronously or a Promise that
+        // resolves to one (for a trust dialog). russh drives the session on
+        // the single wasm thread through russh-util's local spawn, so
+        // awaiting a JsFuture here neither deadlocks nor requires Send.
         let (fp, algorithm) = host_key_info(server_public_key);
-        let accepted = match &self.on_host_key {
-            Some(cb) => {
-                let result = cb.call2(
-                    &JsValue::NULL,
-                    &JsValue::from_str(&fp),
-                    &JsValue::from_str(&algorithm),
-                );
-                result.ok().and_then(|v| v.as_bool()).unwrap_or(false)
-            }
-            None => false,
-        };
-        async move { Ok(accepted) }
+        let result = self.on_host_key.as_ref().map(|cb| {
+            cb.call2(
+                &JsValue::NULL,
+                &JsValue::from_str(&fp),
+                &JsValue::from_str(&algorithm),
+            )
+        });
+        AssertSend(async move {
+            let accepted = match result {
+                Some(Ok(value)) if is_thenable(&value) => {
+                    let promise = js_sys::Promise::resolve(&value);
+                    match JsFuture::from(promise).await {
+                        Ok(value) => value.as_bool().unwrap_or(false),
+                        Err(_) => false,
+                    }
+                }
+                Some(Ok(value)) => value.as_bool().unwrap_or(false),
+                _ => false,
+            };
+            Ok(accepted)
+        })
+    }
+
+    fn exit_status(
+        &mut self,
+        _channel: russh::ChannelId,
+        exit_status: u32,
+        _session: &mut client::Session,
+    ) -> impl std::future::Future<Output = std::result::Result<(), Self::Error>> + Send {
+        debug_log!("ssh-rs: exit-status {exit_status}");
+        self.exit.lock().unwrap().status = Some(exit_status);
+        async { Ok(()) }
+    }
+
+    fn exit_signal(
+        &mut self,
+        _channel: russh::ChannelId,
+        signal_name: Sig,
+        _core_dumped: bool,
+        _error_message: &str,
+        _lang_tag: &str,
+        _session: &mut client::Session,
+    ) -> impl std::future::Future<Output = std::result::Result<(), Self::Error>> + Send {
+        debug_log!("ssh-rs: exit-signal {signal_name:?}");
+        self.exit.lock().unwrap().signal = Some(SigName::from_sig(&signal_name));
+        async { Ok(()) }
     }
 }
 
@@ -366,9 +438,89 @@ fn emit_str(fn_opt: &Option<js_sys::Function>, message: &str) {
     }
 }
 
+/// A short label for a channel message, for build-gated debug tracing. The
+/// data payloads are never formatted, so a debug build does not dump PTY
+/// bytes to the console.
+fn channel_msg_name(msg: &Option<ChannelMsg>) -> String {
+    match msg {
+        Some(ChannelMsg::Data { data }) => format!("Data({}B)", data.len()),
+        Some(ChannelMsg::ExtendedData { data, ext }) => {
+            format!("ExtendedData(ext={ext}, {}B)", data.len())
+        }
+        Some(ChannelMsg::ExitStatus { exit_status }) => format!("ExitStatus({exit_status})"),
+        Some(ChannelMsg::ExitSignal { signal_name, .. }) => format!("ExitSignal({signal_name:?})"),
+        Some(ChannelMsg::Eof) => "Eof".to_string(),
+        Some(ChannelMsg::Close) => "Close".to_string(),
+        Some(ChannelMsg::WindowAdjusted { new_size }) => format!("WindowAdjusted({new_size})"),
+        Some(ChannelMsg::Success) => "Success".to_string(),
+        Some(ChannelMsg::Failure) => "Failure".to_string(),
+        Some(_) => "Other".to_string(),
+        None => "None".to_string(),
+    }
+}
+
 enum WriterCommand {
     Resize { rows: u32, cols: u32 },
     Close,
+}
+
+/// Server-reported termination for an exec/shell channel.
+#[derive(Clone, Copy, Default)]
+struct ExitInfo {
+    status: Option<u32>,
+    signal: Option<SigName>,
+}
+
+/// A signal name that is cheap to copy and compare; `Custom` names are rare
+/// enough that only the first 32 bytes are kept.
+#[derive(Clone, Copy)]
+struct SigName([u8; 32], u8);
+
+impl SigName {
+    fn from_sig(sig: &Sig) -> SigName {
+        // russh keeps Sig::name() private, so the variant table is spelled
+        // out here; a Debug fallback would leak the `Custom("...")` wrapper.
+        let name = match sig {
+            Sig::ABRT => "ABRT",
+            Sig::ALRM => "ALRM",
+            Sig::FPE => "FPE",
+            Sig::HUP => "HUP",
+            Sig::ILL => "ILL",
+            Sig::INT => "INT",
+            Sig::KILL => "KILL",
+            Sig::PIPE => "PIPE",
+            Sig::QUIT => "QUIT",
+            Sig::SEGV => "SEGV",
+            Sig::TERM => "TERM",
+            Sig::USR1 => "USR1",
+            Sig::Custom(name) => name.as_str(),
+        };
+        let mut bytes = [0u8; 32];
+        let len = name.len().min(32);
+        bytes[..len].copy_from_slice(&name.as_bytes()[..len]);
+        SigName(bytes, len as u8)
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0[..self.1 as usize]).unwrap_or("")
+    }
+}
+
+impl ExitInfo {
+    fn into_js(self) -> JsValue {
+        let info = js_sys::Object::new();
+        let code = match self.status {
+            Some(status) => JsValue::from_f64(f64::from(status)),
+            None => JsValue::NULL,
+        };
+        let signal = match self.signal {
+            Some(name) => JsValue::from_str(name.as_str()),
+            None => JsValue::NULL,
+        };
+        let _ = js_sys::Reflect::set(&info, &JsValue::from_str("code"), &code);
+        let _ = js_sys::Reflect::set(&info, &JsValue::from_str("signal"), &signal);
+        info.into()
+    }
 }
 
 struct Completion {
@@ -378,9 +530,17 @@ struct Completion {
 }
 
 /// Emit `onError` (when present) and `onDone` at most once across the reader
-/// and writer tasks.
-fn finish_session(completion: &Arc<Mutex<Completion>>, error: Option<String>) {
-    let (on_error, on_done) = {
+/// and writer tasks. `onDone` receives `{ code, signal }`: `code` is the
+/// exit status or null, `signal` the server signal name or null. The exit
+/// info is read out of the shared cell that the russh handler fills in,
+/// because russh reports exit status out of band (Handler callbacks), not as
+/// channel messages.
+fn finish_session(
+    completion: &Arc<Mutex<Completion>>,
+    exit: &Arc<Mutex<ExitInfo>>,
+    error: Option<String>,
+) {
+    let (on_error, on_done, exit_info) = {
         let mut completion = completion.lock().unwrap();
         if completion.finished {
             return;
@@ -393,13 +553,14 @@ fn finish_session(completion: &Arc<Mutex<Completion>>, error: Option<String>) {
                 None
             },
             completion.on_done.take(),
+            *exit.lock().unwrap(),
         )
     };
     if let Some(message) = error {
         emit_str(&on_error, &message);
     }
     if let Some(done) = on_done {
-        let _ = done.call0(&JsValue::NULL);
+        let _ = done.call1(&JsValue::NULL, &exit_info.into_js());
     }
 }
 
@@ -478,7 +639,8 @@ impl SshClient {
         Ok(api)
     }
 
-    /// Connect, authenticate, open a PTY + shell.
+    /// Connect, authenticate, then open a PTY + shell, or an exec channel
+    /// when `command` is non-empty.
     ///
     /// Option keys and defaults:
     ///
@@ -488,17 +650,23 @@ impl SshClient {
     /// | `password` | optional, `""` | password or keyboard-interactive password |
     /// | `privateKey` | optional, `""` | OpenSSH/PEM private key |
     /// | `privateKeyPassphrase` | optional, `""` | passphrase for `privateKey` |
+    /// | `command` | optional, `""` | non-empty opens an exec channel instead of PTY + shell |
     /// | `cols` | optional, `80` | PTY columns; non-positive uses 80 |
     /// | `rows` | optional, `24` | PTY rows; non-positive uses 24 |
-    /// | `onHostKey` | optional callback; low-level default rejects | synchronous `(fp, algorithm) => bool` |
-    /// | `onData` | optional callback | PTY output; absent discards output |
+    /// | `onHostKey` | optional callback; low-level default rejects | `(fp, algorithm) => bool \| Promise<bool>` |
+    /// | `onData` | optional callback | PTY/exec stdout; absent discards output |
+    /// | `onStderr` | optional callback | exec stderr (ext 1); absent folds into `onData`; PTY output stays merged on `onData` |
     /// | `onError` | optional, absent | channel/transport errors |
-    /// | `onDone` | optional, absent | channel closed, at most once |
+    /// | `onDone` | optional, absent | channel closed, at most once, with `{ code, signal }` |
     ///
-    /// `onHostKey` must return synchronously: returning `false` rejects the
-    /// server key and makes this call fail with russh's `Unknown server key`
-    /// (the JS bridge normalizes it to `host key rejected`). The rejected
-    /// connection is unusable; the caller must open a new transport and retry.
+    /// `onHostKey` may decide synchronously or return a Promise (for a trust
+    /// dialog). Either way `false` rejects the server key and makes this call
+    /// fail with russh's `Unknown server key` (the JS bridge normalizes it to
+    /// `host key rejected`). The rejected connection is unusable; the caller
+    /// must open a new transport and retry.
+    ///
+    /// `onDone` receives `{ code, signal }`: `code` is the server-reported
+    /// exit status or `null`, `signal` the exit signal name or `null`.
     ///
     /// Resolves to `{ read(bytes): bool, resize(rows, cols): void, close(): void }`.
     /// `read` accepts a `Uint8Array` and returns `false` when the 64-entry
@@ -519,10 +687,12 @@ impl SshClient {
         let password = get_string(&opts, "password");
         let private_key = get_string(&opts, "privateKey");
         let passphrase = get_string(&opts, "privateKeyPassphrase");
+        let command = get_string(&opts, "command");
         let rows = get_u32(&opts, "rows", 24);
         let cols = get_u32(&opts, "cols", 80);
         let on_host_key = get_fn(&opts, "onHostKey");
         let on_data = get_fn(&opts, "onData");
+        let on_stderr = get_fn(&opts, "onStderr");
         let on_error = get_fn(&opts, "onError");
         let on_done = get_fn(&opts, "onDone");
 
@@ -532,8 +702,12 @@ impl SshClient {
             ));
         }
 
+        let exit = Arc::new(Mutex::new(ExitInfo::default()));
         let config = Arc::new(client::Config::default());
-        let handler = SshHandler { on_host_key };
+        let handler = SshHandler {
+            on_host_key,
+            exit: exit.clone(),
+        };
         let mut handle: Handle<SshHandler> =
             client::connect_stream(config, JsTransport { shared }, handler)
                 .await
@@ -589,14 +763,23 @@ impl SshClient {
             .channel_open_session()
             .await
             .map_err(|e| JsError::new(&format!("open channel: {}", e)))?;
-        channel
-            .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
-            .await
-            .map_err(|e| JsError::new(&format!("pty: {}", e)))?;
-        channel
-            .request_shell(true)
-            .await
-            .map_err(|e| JsError::new(&format!("shell: {}", e)))?;
+        if command.is_empty() {
+            debug_log!("ssh-rs: request_pty + shell");
+            channel
+                .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+                .await
+                .map_err(|e| JsError::new(&format!("pty: {}", e)))?;
+            channel
+                .request_shell(true)
+                .await
+                .map_err(|e| JsError::new(&format!("shell: {}", e)))?;
+        } else {
+            debug_log!("ssh-rs: exec {:?}", command);
+            channel
+                .exec(true, command.as_bytes())
+                .await
+                .map_err(|e| JsError::new(&format!("exec: {}", e)))?;
+        }
 
         // Split the channel and give the write half to one task. Data, resize
         // and close are ordered there, so no synchronous mutex is held across
@@ -612,6 +795,7 @@ impl SshClient {
         }));
 
         let completion_writer = completion.clone();
+        let exit_writer = exit.clone();
         spawn_local(async move {
             loop {
                 tokio::select! {
@@ -622,6 +806,7 @@ impl SshClient {
                                 if let Err(error) = writer.window_change(cols, rows, 0, 0).await {
                                     finish_session(
                                         &completion_writer,
+                                        &exit_writer,
                                         Some(format!("ssh resize: {}", error)),
                                     );
                                     return;
@@ -630,7 +815,7 @@ impl SshClient {
                             Some(WriterCommand::Close) | None => {
                                 let _ = writer.eof().await;
                                 let _ = writer.close().await;
-                                finish_session(&completion_writer, None);
+                                finish_session(&completion_writer, &exit_writer, None);
                                 return;
                             }
                         }
@@ -641,6 +826,7 @@ impl SshClient {
                                 if let Err(error) = writer.data_bytes(bytes).await {
                                     finish_session(
                                         &completion_writer,
+                                        &exit_writer,
                                         Some(format!("ssh stdin: {}", error)),
                                     );
                                     return;
@@ -649,7 +835,7 @@ impl SshClient {
                             None => {
                                 let _ = writer.eof().await;
                                 let _ = writer.close().await;
-                                finish_session(&completion_writer, None);
+                                finish_session(&completion_writer, &exit_writer, None);
                                 return;
                             }
                         }
@@ -659,22 +845,47 @@ impl SshClient {
         });
 
         let completion_reader = completion.clone();
+        let exit_reader = exit.clone();
         let control_reader = control_tx.clone();
         let on_data_reader = on_data.clone();
+        let is_exec = !command.is_empty();
         spawn_local(async move {
+            // An exec channel ends Data/ExitStatus/Eof/Close: the EOF only
+            // marks the output streams finished, so it must not end the read
+            // loop (the exit status would be missed). A PTY shell, however,
+            // reports its end with EOF and the server keeps the channel open,
+            // so EOF is the shell's terminal message. Only Close (or the
+            // transport dropping, None) finishes an exec session.
             loop {
                 if completion_reader.lock().unwrap().finished {
                     break;
                 }
-                match reader.wait().await {
+                let msg = reader.wait().await;
+                debug_log!("ssh-rs: channel msg {}", channel_msg_name(&msg));
+                match msg {
                     Some(ChannelMsg::Data { data }) => emit(&on_data_reader, &data),
-                    Some(ChannelMsg::ExtendedData { data, .. }) => emit(&on_data_reader, &data),
-                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                    Some(ChannelMsg::ExtendedData { data, ext }) => {
+                        // ext == 1 is SSH_EXTENDED_DATA_STDERR. On an exec
+                        // channel it goes to `onStderr` (falling back to
+                        // `onData`); on a PTY the streams are merged already,
+                        // so everything stays on `onData`.
+                        if is_exec && ext == 1 {
+                            match &on_stderr {
+                                Some(callback) => emit(&Some(callback.clone()), &data),
+                                None => emit(&on_data_reader, &data),
+                            }
+                        } else {
+                            emit(&on_data_reader, &data);
+                        }
+                    }
+                    Some(ChannelMsg::Eof) if !is_exec => break,
+                    Some(ChannelMsg::Close) | None => break,
                     _ => {}
                 }
             }
+            debug_log!("ssh-rs: read loop ended, closing");
             let _ = control_reader.send(WriterCommand::Close).await;
-            finish_session(&completion_reader, None);
+            finish_session(&completion_reader, &exit_reader, None);
         });
 
         let closing_read = closing.clone();

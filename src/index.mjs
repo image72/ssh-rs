@@ -44,19 +44,29 @@ const textEncoder = new TextEncoder();
  * non-positive.
  * @property {number} [rows] optional; defaults to `24` when omitted or
  * non-positive.
+ * @property {string} [command] optional; defaults to `""`; when non-empty the
+ * channel runs `command` through the user's shell (exec request) instead of
+ * opening an interactive PTY + shell.
  * @property {number} [connectTimeoutMs] optional; defaults to `20000` ms;
  * covers TCP/SSH handshake, authentication and PTY/shell setup.
  * @property {number} [closeTimeoutMs] optional; defaults to `3000` ms;
  * bounds `close()` before teardown is reported as an error.
- * @property {(fingerprint: string, algorithm: string) => boolean} onHostKey
- * **required** synchronous host-key decision; return `false` to reject.
- * @property {(bytes: Uint8Array) => void} onData **required** PTY output.
+ * @property {(fingerprint: string, algorithm: string) => boolean | Promise<boolean>} onHostKey
+ * **required** host-key decision; return or resolve `false` to reject. A
+ * Promise result is awaited inside the handshake (for a trust dialog).
+ * @property {(bytes: Uint8Array) => void} onData **required** PTY output, or
+ * exec stdout when `command` is set.
+ * @property {(bytes: Uint8Array) => void} [onStderr] optional; exec stderr.
+ * Only meaningful with `command`; without it the streams stay merged on
+ * `onData`. When omitted on an exec channel, stderr falls back to `onData`.
  * @property {(message: string) => void} [onError] optional; defaults to no-op;
  * called at most once for the first channel/transport error.
  * @property {() => void} [onConnected] optional; defaults to no-op; called
  * after authentication and shell are ready.
- * @property {() => void} [onDone] optional; defaults to no-op; called at most
- * once when the channel closes.
+ * @property {(exit?: { code: number | null, signal: string | null }) => void} [onDone]
+ * optional; defaults to no-op; called at most once when the channel closes.
+ * `code` is the server-reported exit status or `null`, `signal` the exit
+ * signal name or `null`.
  */
 
 /**
@@ -67,9 +77,22 @@ const textEncoder = new TextEncoder();
  * @property {(data: string | Uint8Array) => boolean} write queue stdin; `false`
  * means the input was rejected or the session is closing.
  * @property {(rows: number, cols: number) => void} resize send a PTY
- * `window-change`; note the `rows, cols` order.
+ * `window-change`; note the `rows, cols` order. A no-op on an exec channel.
  * @property {() => Promise<void>} close send SSH EOF/Close and resolve after
  * the channel completes; idempotent.
+ */
+
+/**
+ * The result of {@link execSshCommand}.
+ *
+ * @typedef {object} SshExecResult
+ * @property {Uint8Array} stdout raw stdout bytes.
+ * @property {Uint8Array} stderr raw stderr bytes.
+ * @property {string} stdoutText UTF-8 decoded stdout.
+ * @property {string} stderrText UTF-8 decoded stderr.
+ * @property {number | null} code the exit status, or `null` when the server
+ * reported none (for example a signal kill).
+ * @property {string | null} signal the exit signal name, or `null`.
  */
 
 /** @type {Promise<void> | null} */
@@ -178,12 +201,14 @@ export async function connectSshRust({
 	password,
 	privateKey,
 	privateKeyPassphrase,
+	command,
 	cols,
 	rows,
 	connectTimeoutMs = 20_000,
 	closeTimeoutMs = 3_000,
 	onHostKey,
 	onData,
+	onStderr,
 	onError,
 	onConnected,
 	onDone,
@@ -238,13 +263,13 @@ export async function connectSshRust({
 		}
 	};
 
-	const notifyDone = () => {
+	const notifyDone = (exit) => {
 		if (onDoneCalled) return;
 		onDoneCalled = true;
 		sessionDone = true;
 		resolveSessionDone?.();
 		try {
-			onDone?.();
+			onDone?.(exit);
 		} catch {
 			// Session teardown is already complete.
 		}
@@ -397,13 +422,15 @@ export async function connectSshRust({
 			password,
 			privateKey: privateKey ?? "",
 			privateKeyPassphrase: privateKeyPassphrase ?? "",
+			command: command ?? "",
 			cols,
 			rows,
 			onHostKey: (fingerprint, algorithm) => onHostKey(fingerprint, algorithm),
 			onData: (bytes) => onData(new Uint8Array(bytes)),
+			onStderr: onStderr ? (bytes) => onStderr(new Uint8Array(bytes)) : undefined,
 			onError: (message) => reportError(new Error(message)),
-			onDone: () => {
-				notifyDone();
+			onDone: (exit) => {
+				notifyDone(exit);
 				cleanupAfterDrain();
 			},
 		});
@@ -509,4 +536,94 @@ export async function connectSshRust({
 			return closePromise;
 		},
 	};
+}
+
+/**
+ * Concatenate received byte chunks in order.
+ *
+ * @param {Uint8Array[]} chunks
+ * @returns {Uint8Array}
+ */
+function mergeByteChunks(chunks) {
+	let total = 0;
+	for (const chunk of chunks) total += chunk.length;
+	const out = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		out.set(chunk, offset);
+		offset += chunk.length;
+	}
+	return out;
+}
+
+/**
+ * Run a single command over SSH and collect its output and exit status.
+ *
+ * This is the non-interactive counterpart of {@link connectSshRust}: it opens
+ * an exec channel (no PTY), feeds `stdin` when given, and resolves once the
+ * channel closes. The command is executed through the remote user's shell
+ * (`exec` request), so quoting and pipes work as in `ssh host 'cmd'`.
+ *
+ * @param {SshConnectOptions & { command: string, stdin?: string | Uint8Array }} options
+ * `command` is required; `onData`/`onStderr` may be omitted (output is
+ * collected internally) and are still honored when supplied.
+ * @returns {Promise<SshExecResult>}
+ * @throws {Error} `host key rejected`, authentication, transport failure, or
+ * when `command` is empty.
+ */
+export async function execSshCommand({ command, stdin, onData, onStderr, onError, onDone, ...options }) {
+	if (!command) throw new Error("ssh-rs: execSshCommand requires a non-empty command");
+	const stdoutChunks = [];
+	const stderrChunks = [];
+	const decoder = new TextDecoder();
+	let exit = null;
+	let settled = false;
+	let finish;
+	const done = new Promise((resolve, reject) => {
+		finish = (error) => {
+			if (settled) return;
+			settled = true;
+			if (error) reject(error);
+			else resolve();
+		};
+	});
+
+	const session = await connectSshRust({
+		...options,
+		command,
+		onData(bytes) {
+			stdoutChunks.push(bytes);
+			onData?.(bytes);
+		},
+		onStderr(bytes) {
+			stderrChunks.push(bytes);
+			onStderr?.(bytes);
+		},
+		onError(message) {
+			onError?.(message);
+			finish(new Error(`ssh-rs: ${message}`));
+		},
+		onDone(result) {
+			exit = result ?? null;
+			onDone?.(result);
+			finish();
+		},
+	});
+
+	try {
+		if (stdin !== undefined) session.write(stdin);
+		await done;
+		const stdout = mergeByteChunks(stdoutChunks);
+		const stderr = mergeByteChunks(stderrChunks);
+		return {
+			stdout,
+			stderr,
+			stdoutText: decoder.decode(stdout),
+			stderrText: decoder.decode(stderr),
+			code: exit?.code ?? null,
+			signal: exit?.signal ?? null,
+		};
+	} finally {
+		await session.close().catch(() => {});
+	}
 }
