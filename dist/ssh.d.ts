@@ -9,7 +9,8 @@ export class SshClient {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * Connect, authenticate, open a PTY + shell.
+     * Connect, authenticate, then open a PTY + shell, or an exec channel
+     * when `command` is non-empty.
      *
      * Option keys and defaults:
      *
@@ -19,17 +20,23 @@ export class SshClient {
      * | `password` | optional, `""` | password or keyboard-interactive password |
      * | `privateKey` | optional, `""` | OpenSSH/PEM private key |
      * | `privateKeyPassphrase` | optional, `""` | passphrase for `privateKey` |
+     * | `command` | optional, `""` | non-empty opens an exec channel instead of PTY + shell |
      * | `cols` | optional, `80` | PTY columns; non-positive uses 80 |
      * | `rows` | optional, `24` | PTY rows; non-positive uses 24 |
-     * | `onHostKey` | optional callback; low-level default rejects | synchronous `(fp, algorithm) => bool` |
-     * | `onData` | optional callback | PTY output; absent discards output |
+     * | `onHostKey` | optional callback; low-level default rejects | `(fp, algorithm) => bool \| Promise<bool>` |
+     * | `onData` | optional callback | PTY/exec stdout; absent discards output |
+     * | `onStderr` | optional callback | exec stderr (ext 1); absent folds into `onData`; PTY output stays merged on `onData` |
      * | `onError` | optional, absent | channel/transport errors |
-     * | `onDone` | optional, absent | channel closed, at most once |
+     * | `onDone` | optional, absent | channel closed, at most once, with `{ code, signal }` |
      *
-     * `onHostKey` must return synchronously: returning `false` rejects the
-     * server key and makes this call fail with russh's `Unknown server key`
-     * (the JS bridge normalizes it to `host key rejected`). The rejected
-     * connection is unusable; the caller must open a new transport and retry.
+     * `onHostKey` may decide synchronously or return a Promise (for a trust
+     * dialog). Either way `false` rejects the server key and makes this call
+     * fail with russh's `Unknown server key` (the JS bridge normalizes it to
+     * `host key rejected`). The rejected connection is unusable; the caller
+     * must open a new transport and retry.
+     *
+     * `onDone` receives `{ code, signal }`: `code` is the server-reported
+     * exit status or `null`, `signal` the exit signal name or `null`.
      *
      * Resolves to `{ read(bytes): bool, resize(rows, cols): void, close(): void }`.
      * `read` accepts a `Uint8Array` and returns `false` when the 64-entry
