@@ -99,7 +99,7 @@ To keep the import name `ssh-rs`, alias it in your `package.json`:
 ```json
 {
   "dependencies": {
-    "ssh-rs": "npm:@image72/ssh-rs@0.3.3"
+    "ssh-rs": "npm:@image72/ssh-rs@0.4.0"
   }
 }
 ```
@@ -342,6 +342,9 @@ The returned session has:
 
 - `write(text | bytes): boolean` — queue stdin; strings are UTF-8 encoded once,
   bytes are passed through unchanged. `false` means the input was rejected.
+- `endStdin(): void` — send SSH channel EOF to half-close stdin without closing
+  the channel, so a command that reads stdin until EOF (like `cat`) can finish
+  and report its exit status. Idempotent.
 - `resize(rows, cols): void` — send `window-change`; this is `rows, cols`,
   not `cols, rows`.
 - `close(): Promise<void>` — idempotently send SSH EOF and Close, wait for the
@@ -370,17 +373,75 @@ const result = await execSshCommand({
   privateKey,
   command: "systemctl status nginx",
   stdin: "optional stdin bytes",
+  // timeoutMs: 30000,    // optional; bounds the command run time
+  // signal: ctrl.signal, // optional; AbortSignal cancels the command
   onHostKey: async (fingerprint) => confirm(`Trust ${fingerprint}?`),
 });
 
-if (result.code !== 0) throw new Error(`ssh exited ${result.code}: ${result.stderrText}`);
+if (result.signal !== null) {
+  throw new Error(`ssh terminated by signal ${result.signal}`);
+}
+if (result.code !== 0) {
+  throw new Error(`ssh exited ${result.code}: ${result.stderrText}`);
+}
 console.log(result.stdoutText);
 ```
 
 It resolves to `{ stdout, stderr, stdoutText, stderrText, code, signal }`.
-`onData`/`onStderr` may be supplied to stream output live; the output is
-always collected internally too. A rejected host key (sync or async) throws
-`Error("host key rejected")`.
+After `stdin` is written the bridge half-closes stdin (SSH channel EOF), so
+commands that read until EOF such as `cat` or `wc` complete instead of
+hanging. `code` is the server-reported exit status or `null` (for example a
+signal kill, where `signal` carries the name), so check `signal` first.
+
+`onData`/`onStderr` may be supplied to stream output live. Output is also
+collected internally unless `collectOutput: false`; bound the collection with
+`maxOutputBytes` (rejects when exceeded). A rejected host key (sync or async)
+throws `Error("host key rejected")`.
+
+### `execSshStream()`
+
+For reading output *live* as a web stream with real backpressure — for
+example piping a long log into a terminal or a `WritableStream` without
+buffering it all in memory — use `execSshStream()`. It returns immediately
+with `stdout`/`stderr` `ReadableStream`s and a `done` Promise for the exit
+status:
+
+```js
+import { execSshStream } from "ssh-rs";
+
+const { stdout, stderr, done } = execSshStream({
+  tcp: stream,
+  username: "image72",
+  privateKey,
+  command: "journalctl -u nginx --no-pager",
+  onHostKey: async (fingerprint) => confirm(`Trust ${fingerprint}?`),
+  // highWaterMarkBytes: 1 << 20, // optional; per-stream queue bound
+});
+
+// Read stdout incrementally with backpressure: when the consumer is slow,
+// the SSH channel pauses and flow control pushes back on the server, so
+// memory stays bounded instead of growing with the full output.
+for await (const chunk of stdout) {
+  term.write(chunk);
+}
+// stderr is a separate stream; read it the same way (or cancel it to ignore).
+
+const { code, signal } = await done;
+if (signal !== null) throw new Error(`ssh terminated by signal ${signal}`);
+if (code !== 0) throw new Error(`ssh exited ${code}`);
+```
+
+`stdin` is fed then half-closed (SSH channel EOF), so `cat`-style commands
+complete. Cancelling either stream aborts the command and closes the channel.
+A rejected host key rejects the `done` Promise; an empty `command` throws
+synchronously.
+
+Choose between the two exec helpers by how you consume output:
+
+| Helper | Output model | Use when |
+| --- | --- | --- |
+| `execSshCommand()` | collect → resolve once | you want the full result; small to medium output |
+| `execSshStream()` | `ReadableStream` with backpressure | you stream output live; large or unbounded output |
 
 ### Debug tracing
 

@@ -425,10 +425,17 @@ fn get_fn(opts: &js_sys::Object, key: &str) -> Option<js_sys::Function> {
         .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
 }
 
-fn emit(fn_opt: &Option<js_sys::Function>, bytes: &[u8]) {
-    if let Some(f) = fn_opt {
-        let arr = Uint8Array::from(bytes);
-        let _ = f.call1(&JsValue::NULL, &arr.into());
+/// Emit a data chunk and return a Promise when the JS callback returned one
+/// (a backpressure signal). The reader loop awaits it before pulling the next
+/// channel message, so a slow consumer pauses the channel read and lets SSH
+/// flow control push back on the server. A non-Promise return applies no
+/// backpressure and resolves immediately.
+fn emit_flow(fn_opt: &Option<js_sys::Function>, bytes: &[u8]) -> Option<js_sys::Promise> {
+    let f = fn_opt.as_ref()?;
+    let arr = Uint8Array::from(bytes);
+    match f.call1(&JsValue::NULL, &arr.into()) {
+        Ok(value) if is_thenable(&value) => Some(js_sys::Promise::resolve(&value)),
+        _ => None,
     }
 }
 
@@ -462,6 +469,13 @@ fn channel_msg_name(msg: &Option<ChannelMsg>) -> String {
 enum WriterCommand {
     Resize { rows: u32, cols: u32 },
     Close,
+}
+
+/// Stdin stream payload, in order with the EOF that can follow it. Data and
+/// EOF share one FIFO so a queued write is always flushed before the EOF.
+enum StdinMsg {
+    Data(Vec<u8>),
+    Eof,
 }
 
 /// Server-reported termination for an exec/shell channel.
@@ -668,10 +682,11 @@ impl SshClient {
     /// `onDone` receives `{ code, signal }`: `code` is the server-reported
     /// exit status or `null`, `signal` the exit signal name or `null`.
     ///
-    /// Resolves to `{ read(bytes): bool, resize(rows, cols): void, close(): void }`.
+    /// Resolves to `{ read(bytes): bool, resize(rows, cols): void, eof(): void, close(): void }`.
     /// `read` accepts a `Uint8Array` and returns `false` when the 64-entry
     /// stdin queue is full or the channel is closing. A single writer task
-    /// serializes stdin, resize and close, then sends EOF before Close.
+    /// serializes stdin, resize, eof and close; `eof` half-closes stdin
+    /// without closing the channel, and close sends EOF before Close.
     ///
     /// # Errors
     ///
@@ -785,7 +800,7 @@ impl SshClient {
         // and close are ordered there, so no synchronous mutex is held across
         // an await and no two tasks race to write the channel.
         let (mut reader, writer) = channel.split();
-        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinMsg>(64);
         let (control_tx, mut control_rx) = mpsc::channel::<WriterCommand>(8);
         let closing = Arc::new(Mutex::new(false));
         let completion = Arc::new(Mutex::new(Completion {
@@ -822,12 +837,22 @@ impl SshClient {
                     }
                     data = stdin_rx.recv() => {
                         match data {
-                            Some(bytes) => {
+                            Some(StdinMsg::Data(bytes)) => {
                                 if let Err(error) = writer.data_bytes(bytes).await {
                                     finish_session(
                                         &completion_writer,
                                         &exit_writer,
                                         Some(format!("ssh stdin: {}", error)),
+                                    );
+                                    return;
+                                }
+                            }
+                            Some(StdinMsg::Eof) => {
+                                if let Err(error) = writer.eof().await {
+                                    finish_session(
+                                        &completion_writer,
+                                        &exit_writer,
+                                        Some(format!("ssh stdin eof: {}", error)),
                                     );
                                     return;
                                 }
@@ -862,8 +887,12 @@ impl SshClient {
                 }
                 let msg = reader.wait().await;
                 debug_log!("ssh-rs: channel msg {}", channel_msg_name(&msg));
-                match msg {
-                    Some(ChannelMsg::Data { data }) => emit(&on_data_reader, &data),
+                // A data chunk may carry a JS backpressure Promise; awaiting it
+                // before the next reader.wait() throttles the channel to the
+                // consumer's pace. A rejected Promise is treated as a closed
+                // consumer and does not fail the channel.
+                let flow = match msg {
+                    Some(ChannelMsg::Data { data }) => Some(emit_flow(&on_data_reader, &data)),
                     Some(ChannelMsg::ExtendedData { data, ext }) => {
                         // ext == 1 is SSH_EXTENDED_DATA_STDERR. On an exec
                         // channel it goes to `onStderr` (falling back to
@@ -871,16 +900,19 @@ impl SshClient {
                         // so everything stays on `onData`.
                         if is_exec && ext == 1 {
                             match &on_stderr {
-                                Some(callback) => emit(&Some(callback.clone()), &data),
-                                None => emit(&on_data_reader, &data),
+                                Some(callback) => Some(emit_flow(&Some(callback.clone()), &data)),
+                                None => Some(emit_flow(&on_data_reader, &data)),
                             }
                         } else {
-                            emit(&on_data_reader, &data);
+                            Some(emit_flow(&on_data_reader, &data))
                         }
                     }
                     Some(ChannelMsg::Eof) if !is_exec => break,
                     Some(ChannelMsg::Close) | None => break,
-                    _ => {}
+                    _ => None,
+                };
+                if let Some(Some(promise)) = flow {
+                    let _ = JsFuture::from(promise).await;
                 }
             }
             debug_log!("ssh-rs: read loop ended, closing");
@@ -889,13 +921,14 @@ impl SshClient {
         });
 
         let closing_read = closing.clone();
+        let stdin_read = stdin_tx.clone();
         let read = Closure::wrap(Box::new(move |data: Uint8Array| -> bool {
             if *closing_read.lock().unwrap() {
                 return false;
             }
             let mut bytes = vec![0u8; data.length() as usize];
             data.copy_to(&mut bytes);
-            stdin_tx.try_send(bytes).is_ok()
+            stdin_read.try_send(StdinMsg::Data(bytes)).is_ok()
         }) as Box<dyn FnMut(Uint8Array) -> bool>);
 
         let closing_resize = closing.clone();
@@ -906,6 +939,20 @@ impl SshClient {
             }
             let _ = control_resize.try_send(WriterCommand::Resize { rows, cols });
         }) as Box<dyn FnMut(u32, u32)>);
+
+        let closing_eof = closing.clone();
+        let stdin_eof = stdin_tx.clone();
+        let eof = Closure::wrap(Box::new(move || {
+            if *closing_eof.lock().unwrap() {
+                return;
+            }
+            let stdin = stdin_eof.clone();
+            if stdin.try_send(StdinMsg::Eof).is_err() {
+                spawn_local(async move {
+                    let _ = stdin.send(StdinMsg::Eof).await;
+                });
+            }
+        }) as Box<dyn FnMut()>);
 
         let closing_close = closing.clone();
         let control_close = control_tx.clone();
@@ -928,6 +975,7 @@ impl SshClient {
         let api = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&api, &JsValue::from_str("read"), &read.into_js_value());
         let _ = js_sys::Reflect::set(&api, &JsValue::from_str("resize"), &resize.into_js_value());
+        let _ = js_sys::Reflect::set(&api, &JsValue::from_str("eof"), &eof.into_js_value());
         let _ = js_sys::Reflect::set(&api, &JsValue::from_str("close"), &close.into_js_value());
         Ok(api)
     }

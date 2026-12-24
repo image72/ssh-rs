@@ -76,6 +76,9 @@ const textEncoder = new TextEncoder();
  * @property {SshByteStream} stream the TCP stream, for connection-table cleanup.
  * @property {(data: string | Uint8Array) => boolean} write queue stdin; `false`
  * means the input was rejected or the session is closing.
+ * @property {() => void} endStdin send SSH channel EOF to half-close stdin;
+ * the channel stays open so the peer can finish stdout/stderr and report the
+ * exit status. Idempotent. A no-op once closing.
  * @property {(rows: number, cols: number) => void} resize send a PTY
  * `window-change`; note the `rows, cols` order. A no-op on an exec channel.
  * @property {() => Promise<void>} close send SSH EOF/Close and resolve after
@@ -496,6 +499,14 @@ export async function connectSshRust({
 				return false;
 			}
 		},
+		endStdin() {
+			if (finished || closing) return;
+			try {
+				session.eof();
+			} catch (error) {
+				terminate(error, true);
+			}
+		},
 		resize(r, c) {
 			if (finished || closing) return;
 			try {
@@ -539,6 +550,183 @@ export async function connectSshRust({
 }
 
 /**
+ * Run a single command over SSH and stream its output as web streams with
+ * real backpressure.
+ *
+ * Unlike {@link execSshCommand}, which collects output and resolves when the
+ * command finishes, this returns immediately with `stdout`/`stderr`
+ * `ReadableStream`s plus a `done` Promise for the exit status. Output flows
+ * through the streams as it arrives. When a stream's queue is full the
+ * producer pauses: the SSH read loop waits for the consumer to drain it
+ * before pulling the next chunk, and SSH flow control pushes back on the
+ * server, so memory stays bounded by `highWaterMarkBytes` per stream instead
+ * of growing with the full output.
+ *
+ * @param {SshConnectOptions & {
+ *   command: string,
+ *   stdin?: string | Uint8Array,
+ *   signal?: AbortSignal,
+ *   highWaterMarkBytes?: number,
+ * }} options
+ * `command` is required. `highWaterMarkBytes` bounds each stream's queue
+ * (default 1 MiB per stream); smaller values apply backpressure sooner.
+ * `signal` aborts the command, closing the channel and erroring the streams.
+ * Cancelling either stream aborts the command.
+ * @returns {{ stdout: ReadableStream<Uint8Array>, stderr: ReadableStream<Uint8Array>, done: Promise<{ code: number | null, signal: string | null }> }}
+ * @throws {Error} `host key rejected`, authentication, transport failure, or
+ * when `command` is empty (thrown synchronously).
+ */
+export function execSshStream({ command, stdin, signal, highWaterMarkBytes = 1 << 20, ...options }) {
+	if (!command) throw new Error("ssh-rs: execSshStream requires a non-empty command");
+
+	let abortListener;
+	let session;
+	// Set by the channelDone executor below; resolves once the channel ends,
+	// errors, or a stream is cancelled. Defaults to a no-op so an early
+	// stream cancel before connect does not throw on an unset function.
+	let settle = () => {};
+
+	// A channel stream applies backpressure by returning a Promise from the
+	// SSH data callback once its queue is full; the Promise resolves when the
+	// consumer drains the queue (pull) or the stream is torn down (cancel).
+	const makeChannelStream = () => {
+		let controller;
+		/** @type {(() => void) | null} */
+		let resume = null;
+		let failed = null;
+		let closed = false;
+		const stream = new ReadableStream(
+			{
+				start(c) {
+					controller = c;
+				},
+				pull() {
+					// The consumer wants more: release the producer's backpressure.
+					resume?.();
+					resume = null;
+				},
+				cancel(reason) {
+					failed = reason instanceof Error ? reason : new Error(String(reason ?? "cancelled"));
+					resume?.();
+					resume = null;
+					settle();
+					session?.close().catch(() => {});
+				},
+			},
+			new ByteLengthQueuingStrategy({ highWaterMark: highWaterMarkBytes }),
+		);
+		return {
+			stream,
+			get failed() {
+				return failed;
+			},
+			/** Push a chunk; returns a Promise while the queue is full, else undefined. */
+			push(chunk) {
+				if (failed || closed) return undefined;
+				controller.enqueue(chunk);
+				if ((controller.desiredSize ?? 0) > 0) return undefined;
+				return new Promise((resolve) => {
+					resume = resolve;
+				});
+			},
+			/** Close the stream for more data; release any backpressure waiter. */
+			close() {
+				if (closed || failed) return;
+				closed = true;
+				try {
+					controller.close();
+				} catch {
+					// The stream may already be errored by the consumer.
+				}
+				resume?.();
+				resume = null;
+			},
+			/** Error the stream; release any backpressure waiter. */
+			error(err) {
+				if (failed) return;
+				failed = err;
+				try {
+					controller.error(err);
+				} catch {
+					// The stream may already be closed.
+				}
+				resume?.();
+				resume = null;
+			},
+		};
+	};
+
+	const out = makeChannelStream();
+	const err = makeChannelStream();
+
+	let finished = false;
+	const cleanup = () => {
+		if (finished) return;
+		finished = true;
+		if (signal && abortListener) signal.removeEventListener("abort", abortListener);
+	};
+
+	const done = (async () => {
+		if (signal?.aborted) {
+			const reason = signal.reason ?? new Error("ssh-rs: exec aborted");
+			out.error(reason);
+			err.error(reason);
+			throw reason;
+		}
+		let exit = null;
+		let channelError = null;
+		const channelDone = new Promise((resolve) => {
+			settle = resolve;
+		});
+		session = await connectSshRust({
+			...options,
+			command,
+			onData(bytes) {
+				return out.push(bytes);
+			},
+			onStderr(bytes) {
+				return err.push(bytes);
+			},
+			onError(message) {
+				channelError = new Error(`ssh-rs: ${message}`);
+				out.error(channelError);
+				err.error(channelError);
+				settle();
+			},
+			onDone(result) {
+				exit = result ?? null;
+				out.close();
+				err.close();
+				settle();
+			},
+		});
+		if (stdin !== undefined && !session.write(stdin)) {
+			throw new Error("ssh-rs: failed to enqueue stdin");
+		}
+		session.endStdin();
+		if (signal) {
+			abortListener = () => {
+				const reason = signal.reason ?? new Error("ssh-rs: exec aborted");
+				out.error(reason);
+				err.error(reason);
+				session?.close().catch(() => {});
+				settle();
+			};
+			signal.addEventListener("abort", abortListener, { once: true });
+		}
+		await channelDone;
+		cleanup();
+		await session.close().catch(() => {});
+		if (channelError) throw channelError;
+		if (out.failed && !channelError) throw out.failed;
+		if (err.failed && !channelError) throw err.failed;
+		return { code: exit?.code ?? null, signal: exit?.signal ?? null };
+	})();
+
+	return { stdout: out.stream, stderr: err.stream, done };
+}
+
+/**
  * Concatenate received byte chunks in order.
  *
  * @param {Uint8Array[]} chunks
@@ -560,23 +748,50 @@ function mergeByteChunks(chunks) {
  * Run a single command over SSH and collect its output and exit status.
  *
  * This is the non-interactive counterpart of {@link connectSshRust}: it opens
- * an exec channel (no PTY), feeds `stdin` when given, and resolves once the
- * channel closes. The command is executed through the remote user's shell
- * (`exec` request), so quoting and pipes work as in `ssh host 'cmd'`.
+ * an exec channel (no PTY), feeds `stdin` when given and then half-closes
+ * stdin (SSH channel EOF) so commands that wait for EOF, like `cat`, can
+ * finish. The command is executed through the remote user's shell (`exec`
+ * request), so quoting and pipes work as in `ssh host 'cmd'`.
  *
- * @param {SshConnectOptions & { command: string, stdin?: string | Uint8Array }} options
- * `command` is required; `onData`/`onStderr` may be omitted (output is
- * collected internally) and are still honored when supplied.
+ * @param {SshConnectOptions & {
+ *   command: string,
+ *   stdin?: string | Uint8Array,
+ *   timeoutMs?: number,
+ *   signal?: AbortSignal,
+ *   collectOutput?: boolean,
+ *   maxOutputBytes?: number,
+ * }} options
+ * `command` is required. `timeoutMs` bounds the command run time (not the
+ * connect handshake, which `connectTimeoutMs` covers); `0` or omission means
+ * no limit. `signal` aborts the command, closing the channel. Output is
+ * collected internally unless `collectOutput` is `false`; collection is
+ * bounded by `maxOutputBytes` (default unlimited) and rejects when exceeded.
+ * `onData`/`onStderr` are still honored when supplied.
  * @returns {Promise<SshExecResult>}
- * @throws {Error} `host key rejected`, authentication, transport failure, or
- * when `command` is empty.
+ * @throws {Error} `host key rejected`, authentication, transport failure,
+ * timeout, abort, output overflow, or when `command` is empty.
  */
-export async function execSshCommand({ command, stdin, onData, onStderr, onError, onDone, ...options }) {
+export async function execSshCommand({
+	command,
+	stdin,
+	onData,
+	onStderr,
+	onError,
+	onDone,
+	timeoutMs = 0,
+	signal,
+	collectOutput = true,
+	maxOutputBytes = 0,
+	...options
+}) {
 	if (!command) throw new Error("ssh-rs: execSshCommand requires a non-empty command");
+	if (signal?.aborted) throw signal.reason ?? new Error("ssh-rs: exec aborted");
 	const stdoutChunks = [];
 	const stderrChunks = [];
 	const decoder = new TextDecoder();
 	let exit = null;
+	let stdoutBytes = 0;
+	let stderrBytes = 0;
 	let settled = false;
 	let finish;
 	const done = new Promise((resolve, reject) => {
@@ -588,30 +803,98 @@ export async function execSshCommand({ command, stdin, onData, onStderr, onError
 		};
 	});
 
-	const session = await connectSshRust({
-		...options,
-		command,
-		onData(bytes) {
-			stdoutChunks.push(bytes);
-			onData?.(bytes);
-		},
-		onStderr(bytes) {
-			stderrChunks.push(bytes);
-			onStderr?.(bytes);
-		},
-		onError(message) {
-			onError?.(message);
-			finish(new Error(`ssh-rs: ${message}`));
-		},
-		onDone(result) {
-			exit = result ?? null;
-			onDone?.(result);
-			finish();
-		},
-	});
+	let timer;
+	let abortListener;
+	// Callbacks can fire before connectSshRust() resolves, so the session is
+	// held behind a ref they can reach.
+	const sessionRef = { current: null };
+	try {
+		const connected = await connectSshRust({
+			...options,
+			command,
+			onData(bytes) {
+				stdoutBytes += bytes.length;
+				if (collectOutput) {
+					if (maxOutputBytes > 0 && stdoutBytes > maxOutputBytes) {
+						finish(new Error(`ssh-rs: stdout exceeded ${maxOutputBytes} bytes`));
+						sessionRef.current?.close().catch(() => {});
+						return;
+					}
+					stdoutChunks.push(bytes);
+				}
+				try {
+					onData?.(bytes);
+				} catch {
+					// A UI callback must not break collection or channel teardown.
+				}
+			},
+			onStderr(bytes) {
+				stderrBytes += bytes.length;
+				if (collectOutput) {
+					if (maxOutputBytes > 0 && stderrBytes > maxOutputBytes) {
+						finish(new Error(`ssh-rs: stderr exceeded ${maxOutputBytes} bytes`));
+						sessionRef.current?.close().catch(() => {});
+						return;
+					}
+					stderrChunks.push(bytes);
+				}
+				try {
+					onStderr?.(bytes);
+				} catch {
+					// A UI callback must not break collection or channel teardown.
+				}
+			},
+			onError(message) {
+				// finish() runs before the user callback so a throwing callback
+				// can never leave the exec Promise pending.
+				finish(new Error(`ssh-rs: ${message}`));
+				try {
+					onError?.(message);
+				} catch {
+					// The exec Promise is already settled.
+				}
+			},
+			onDone(result) {
+				exit = result ?? null;
+				// finish() runs before the user callback, see onError above.
+				finish();
+				try {
+					onDone?.(result);
+				} catch {
+					// The exec Promise is already settled.
+				}
+			},
+		});
+		sessionRef.current = connected;
+	} catch (error) {
+		finish(error);
+		throw error;
+	}
+	const session = sessionRef.current;
+
+	if (timeoutMs > 0) {
+		timer = setTimeout(() => {
+			finish(new Error(`ssh-rs: command timed out after ${timeoutMs} ms`));
+			session.close().catch(() => {});
+		}, timeoutMs);
+	}
+	if (signal) {
+		abortListener = () => {
+			finish(signal.reason ?? new Error("ssh-rs: exec aborted"));
+			session.close().catch(() => {});
+		};
+		signal.addEventListener("abort", abortListener, { once: true });
+	}
 
 	try {
-		if (stdin !== undefined) session.write(stdin);
+		if (stdin !== undefined) {
+			if (!session.write(stdin)) {
+				throw new Error("ssh-rs: failed to enqueue stdin");
+			}
+		}
+		// Half-close stdin so commands waiting on EOF (cat, sort, ...) can run
+		// to completion; the channel stays open for output and the exit status.
+		session.endStdin();
 		await done;
 		const stdout = mergeByteChunks(stdoutChunks);
 		const stderr = mergeByteChunks(stderrChunks);
@@ -624,6 +907,8 @@ export async function execSshCommand({ command, stdin, onData, onStderr, onError
 			signal: exit?.signal ?? null,
 		};
 	} finally {
+		clearTimeout(timer);
+		if (signal && abortListener) signal.removeEventListener("abort", abortListener);
 		await session.close().catch(() => {});
 	}
 }

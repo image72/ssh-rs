@@ -8,7 +8,7 @@ import { connect } from "node:net";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
-import { execSshCommand } from "../src/index.mjs";
+import { execSshCommand, execSshStream } from "../src/index.mjs";
 
 const host = process.env.SSH_HOST ?? "127.0.0.1";
 const port = Number(process.env.SSH_PORT ?? 22);
@@ -139,12 +139,12 @@ function makeHostKey(hostKeyLog) {
 	};
 }
 
-async function runExec({ command, stdin, hostKeyLog }) {
+async function runExec({ command, stdin, hostKeyLog, ...extra }) {
 	const socket = await openSocket();
 	const stream = new NodeByteStream(socket);
 	const timer = setTimeout(() => {
 		socket.destroy(new Error(`exec timed out after ${timeoutMs} ms`));
-	}, timeoutMs);
+	}, timeoutMs * 3);
 	try {
 		return await execSshCommand({
 			tcp: stream,
@@ -153,6 +153,7 @@ async function runExec({ command, stdin, hostKeyLog }) {
 			stdin,
 			connectTimeoutMs: timeoutMs,
 			onHostKey: makeHostKey(hostKeyLog),
+			...extra,
 		});
 	} finally {
 		clearTimeout(timer);
@@ -184,9 +185,74 @@ try {
 	check("stdout isolated", both.stdoutText === "o1", JSON.stringify(both.stdoutText));
 	check("stderr isolated", both.stderrText === "e1", JSON.stringify(both.stderrText));
 
-	// 4. stdin is fed to the command.
+	// 4. stdin is fed to the command, then EOF lets it finish (no deadlock).
 	const echo = await runExec({ command: "cat", stdin: "stdin-payload", hostKeyLog: [] });
 	check("stdin piped", echo.stdoutText === "stdin-payload", JSON.stringify(echo.stdoutText));
+
+	// 4b. a command that blocks on stdin EOF (wc -c) completes and reports the
+	// byte count, proving endStdin() half-closes stdin without killing output.
+	const counted = await runExec({ command: "wc -c", stdin: "abcde", hostKeyLog: [] });
+	check("stdin EOF unblocks reader", counted.stdoutText.trim() === "5", JSON.stringify(counted.stdoutText));
+
+	// 4c. large output across many chunks is collected in full.
+	const big = await runExec({ command: "yes ABCDEFGH | head -c 200000", hostKeyLog: [] });
+	check("large output collected", big.stdout.length === 200000, `bytes=${big.stdout.length}`);
+
+	// 4d. timeoutMs terminates a long-running command.
+	const t0 = Date.now();
+	let timedOut = false;
+	try {
+		await runExec({ command: "sleep 30", hostKeyLog: [], timeoutMs: 2000 });
+	} catch (error) {
+		timedOut = /timed out/.test(error?.message ?? "");
+	}
+	check("timeoutMs rejects long command", timedOut && Date.now() - t0 < 10000, `elapsed=${Date.now() - t0}ms`);
+
+	// 4e. AbortSignal aborts a running command.
+	const aborter = new AbortController();
+	let aborted = false;
+	try {
+		const pending = runExec({ command: "sleep 30", hostKeyLog: [], signal: aborter.signal });
+		setTimeout(() => aborter.abort(new Error("user aborted")), 500);
+		await pending;
+	} catch (error) {
+		aborted = /abort/i.test(error?.message ?? "");
+	}
+	check("AbortSignal rejects command", aborted);
+
+	// 4f. maxOutputBytes bounds collection and rejects on overflow.
+	let overflowed = false;
+	try {
+		await runExec({ command: "yes ABCDEFGH | head -c 100000", hostKeyLog: [], maxOutputBytes: 10000 });
+	} catch (error) {
+		overflowed = /exceeded/.test(error?.message ?? "");
+	}
+	check("maxOutputBytes rejects overflow", overflowed);
+
+	// 4g. collectOutput:false streams via onData without internal collection.
+	let streamed = 0;
+	const nocollect = await runExec({
+		command: "printf 'stream-me'",
+		hostKeyLog: [],
+		collectOutput: false,
+		onData: (bytes) => {
+			streamed += bytes.length;
+		},
+	});
+	check("collectOutput:false streams", streamed === 9 && nocollect.stdout.length === 0, `streamed=${streamed} kept=${nocollect.stdout.length}`);
+
+	// 4h. a throwing onDone callback does not leave the Promise pending.
+	let threwOk = true;
+	const doneResult = await runExec({
+		command: "printf 'x'",
+		hostKeyLog: [],
+		onDone: () => {
+			throw new Error("ui callback failed");
+		},
+	}).catch(() => {
+		threwOk = false;
+	});
+	check("throwing onDone still resolves", threwOk && doneResult?.code === 0, `code=${doneResult?.code}`);
 
 	// 5. empty command is rejected before any connection.
 	let rejected = false;
@@ -196,6 +262,96 @@ try {
 		rejected = /non-empty command/.test(error?.message ?? "");
 	}
 	check("empty command rejected", rejected);
+
+	// 6. execSshStream: for-await reads stdout with backpressure on a slow
+	// consumer, without losing bytes. A small high-water mark forces the
+	// producer to pause while the consumer sleeps between chunks.
+	{
+		const socket = await openSocket();
+		const stream = new NodeByteStream(socket);
+		let streamed = 0;
+		let chunks = 0;
+		try {
+			const { stdout, done } = execSshStream({
+				tcp: stream,
+				...auth,
+				command: "yes ABCDEFGH | head -c 500000",
+				highWaterMarkBytes: 4096,
+				onHostKey: makeHostKey([]),
+			});
+			for await (const chunk of stdout) {
+				streamed += chunk.length;
+				chunks++;
+				// A slow consumer: force the producer to apply backpressure.
+				await new Promise((r) => setTimeout(r, 1));
+			}
+			const result = await done;
+			check("stream for-await bytes", streamed === 500000, `bytes=${streamed}`);
+			check("stream for-await exit", result.code === 0, `code=${result.code}`);
+			check("stream backpressure chunked", chunks > 1, `chunks=${chunks}`);
+		} catch (error) {
+			check("stream for-await", false, error?.message ?? String(error));
+		} finally {
+			socket.removeAllListeners();
+			socket.destroy();
+		}
+	}
+
+	// 7. execSshStream: stdout and stderr stay on separate streams.
+	{
+		const socket = await openSocket();
+		const stream = new NodeByteStream(socket);
+		try {
+			const { stdout, stderr, done } = execSshStream({
+				tcp: stream,
+				...auth,
+				command: "printf 'o1'; printf 'e1' >&2",
+				onHostKey: makeHostKey([]),
+			});
+			const readAll = async (rs) => {
+				let text = "";
+				const dec = new TextDecoder();
+				for await (const c of rs) text += dec.decode(c, { stream: true });
+				return text;
+			};
+			const outText = await readAll(stdout);
+			const errText = await readAll(stderr);
+			const result = await done;
+			check("stream stdout isolated", outText === "o1", JSON.stringify(outText));
+			check("stream stderr isolated", errText === "e1", JSON.stringify(errText));
+			check("stream exit code", result.code === 0, `code=${result.code}`);
+		} catch (error) {
+			check("stream separate streams", false, error?.message ?? String(error));
+		} finally {
+			socket.removeAllListeners();
+			socket.destroy();
+		}
+	}
+
+	// 8. execSshStream: stdin is fed then half-closed (cat finishes).
+	{
+		const socket = await openSocket();
+		const stream = new NodeByteStream(socket);
+		try {
+			const { stdout, done } = execSshStream({
+				tcp: stream,
+				...auth,
+				command: "cat",
+				stdin: "stream-stdin",
+				onHostKey: makeHostKey([]),
+			});
+			let text = "";
+			const dec = new TextDecoder();
+			for await (const c of stdout) text += dec.decode(c, { stream: true });
+			const result = await done;
+			check("stream stdin EOF", text === "stream-stdin" && result.code === 0, `text=${JSON.stringify(text)} code=${result.code}`);
+		} catch (error) {
+			check("stream stdin EOF", false, error?.message ?? String(error));
+		} finally {
+			socket.removeAllListeners();
+			socket.destroy();
+		}
+	}
 
 	if (failures > 0) throw new Error(`${failures}/${checks} checks failed`);
 	console.log(`\nPASS ${username}@${host}:${port} exec via ssh-rs (${checks} checks)`);

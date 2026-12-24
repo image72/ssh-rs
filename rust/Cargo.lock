@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-rs"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "base64",
  "getrandom 0.2.17",

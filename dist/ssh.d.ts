@@ -38,10 +38,11 @@ export class SshClient {
      * `onDone` receives `{ code, signal }`: `code` is the server-reported
      * exit status or `null`, `signal` the exit signal name or `null`.
      *
-     * Resolves to `{ read(bytes): bool, resize(rows, cols): void, close(): void }`.
+     * Resolves to `{ read(bytes): bool, resize(rows, cols): void, eof(): void, close(): void }`.
      * `read` accepts a `Uint8Array` and returns `false` when the 64-entry
      * stdin queue is full or the channel is closing. A single writer task
-     * serializes stdin, resize and close, then sends EOF before Close.
+     * serializes stdin, resize, eof and close; `eof` half-closes stdin
+     * without closing the channel, and close sends EOF before Close.
      *
      * # Errors
      *
